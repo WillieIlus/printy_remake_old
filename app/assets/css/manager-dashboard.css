@@ -233,6 +233,9 @@
 .manager-connection-details dd { margin: 0; color: var(--manager-charcoal); font-weight: 700; text-align: right; }
 .manager-refresh { align-self: flex-start; margin: auto 20px 20px; }
 .manager-spin { animation: manager-spin 900ms linear infinite; }
+.admin-section { margin-top: 18px; }
+.admin-section .app-surface { border-color: var(--manager-line); background: var(--manager-card); box-shadow: none; }
+.admin-section .mini-label { color: var(--manager-muted); }
 
 @keyframes manager-counter-in { from { opacity: .25; transform: translateY(7px); } to { opacity: 1; transform: translateY(0); } }
 @keyframes manager-bar-fill { from { width: 0; } to { width: var(--manager-bar); } }

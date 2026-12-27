@@ -6,6 +6,11 @@ export function finiteNumber(value: unknown): number | null {
   return Number.isFinite(number) ? number : null
 }
 
+/** Read the notification total shared by every dashboard/counts/ role. */
+export function unreadNotificationCount(payload: any): number | null {
+  return finiteNumber(payload?.counts?.unread_notifications)
+}
+
 export function stageState(value: unknown): string {
   const state = String(value || '').toLowerCase()
   if (state === 'completed' || state === 'done') return 'done'
@@ -123,6 +128,16 @@ export function weekStartNairobi(now = new Date()): Date {
   return new Date(`${calendar.toISOString().slice(0, 10)}T00:00:00+03:00`)
 }
 
+/**
+ * Count the jobs in a role-specific list using the backend's active definition.
+ * The counts endpoint chooses a role by account priority, so a multi-role
+ * manager must not use its active_jobs value for the selected workspace.
+ */
+export function activeJobCount(rows: any[] | null | undefined): number | null {
+  if (!Array.isArray(rows)) return null
+  return rows.filter((row) => !['completed', 'cancelled'].includes(String(row?.status || '').toLowerCase())).length
+}
+
 /** Count only jobs with the API's exact completion timestamp. */
 export function completedThisWeek(rows: any[] | null | undefined, now = new Date()): number | null {
   if (!Array.isArray(rows)) return null
@@ -180,7 +195,7 @@ export function jobCode(row: any, detail: any, card: any): string {
 export function dueAt(...jobs: any[]): string | null {
   for (const job of jobs) {
     const value = job?.ticket?.due_at || job?.next_step?.due_at || job?.due?.due_date
-      || job?.timing?.due_date || job?.workflow?.due_at
+      || job?.timing?.due_date || job?.workflow?.due_at || job?.due_at
     if (value) return String(value)
   }
   return null
@@ -310,11 +325,28 @@ export function ownerLabel(card: any, row: any): string {
   return label.charAt(0).toUpperCase() + label.slice(1)
 }
 
-export function activityItems(card: any): any[] {
+export function activityItems(
+  card: any,
+  role: 'manager' | 'buyer' | 'printer' | 'admin' = 'manager',
+): any[] {
   if (!Array.isArray(card?.thread)) return []
+  // Manager/admin threads retain their server-provided presentation fields.
+  // Printer activity is a separate, smaller projection: never spread a raw
+  // event here, or body/actor/metadata fields could bypass the row redaction.
+  const thread = role === 'printer'
+    ? card.thread
+      .filter((item: any) => item && typeof item === 'object' && !Array.isArray(item))
+      .map((item: any, index: number) => ({
+        id: typeof item.id === 'string' || typeof item.id === 'number' ? item.id : `activity-${index}`,
+        type: typeof item.type === 'string' ? item.type : 'note',
+        at: typeof item.at === 'string' ? item.at : null,
+        title: typeof item.title === 'string' ? item.title : '',
+        stage: typeof item.stage === 'string' ? item.stage : null,
+      }))
+    : card.thread
   // The card API already returns one chronological thread; do not re-sort ISO
   // strings with different offsets. Show the latest four, newest first.
-  return card.thread
+  return thread
     .map((item: any, index: number) => ({ ...item, _dashboardIndex: index }))
     .filter((item: any) => item && item.title)
     .slice(-4)
@@ -363,7 +395,7 @@ export function jobStatus(row: any): { label: string; tone: string } {
   }
   const current = stages.find((stage) => ['current', 'overdue'].includes(stageState(stage?.state || stage?.status)))
   if (current) return { label: String(current.label || current.key || 'In progress'), tone: String(current.key || 'current') }
-  const label = row?.section_label || row?.status || row?.ticket?.current_stage_key
+  const label = row?.section_label || row?.status_label || row?.status || row?.ticket?.current_stage_key
   if (!label) return { label: '—', tone: 'waiting' }
   const text = String(label).replace(/[_-]+/g, ' ')
   const normalized = text.charAt(0).toUpperCase() + text.slice(1)

@@ -25,6 +25,8 @@
     "@tailwindcss/vite": "^4.1.16",
     "@types/node": "22",
     "@types/ws": "^8.5.13",
+    "@vue/test-utils": "^2.4.6",
+    "jsdom": "^26.1.0",
     "tailwindcss": "^4.1.16",
     "typescript": "^5.9.3",
     "vitest": "^5.1.2",

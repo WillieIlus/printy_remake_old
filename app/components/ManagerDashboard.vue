@@ -4,10 +4,10 @@ import {
   MessageCircle, Package, RefreshCw, Search, Settings2, UserRound, Wifi,
 } from 'lucide-vue-next'
 import {
-  activityItems, completedThisWeek, dateLabel, dueAt, formatQuantity,
+  activeJobCount, activityItems, completedThisWeek, dateLabel, dueAt, finiteNumber, formatQuantity,
   isOverdue, jobCode, jobStatus, managerStages, nextAction, needsYou, ownerLabel,
   productionSteps, progressPercent, productFor, quantityFor,
-  remainingLabel, serverNow, timeLabel, timelineItems,
+  remainingLabel, serverNow, timeLabel, timelineItems, unreadNotificationCount,
 } from '~/utils/managerDashboard'
 import { appRoute } from '~/utils/format'
 import type { UiRole } from '~/composables/useAuth'
@@ -188,10 +188,10 @@ const fallbackPolling = computed(() => connection.value === 'reconnecting' ? 'Ac
 
 const summaryCards = computed(() => [
   { key: 'needs', label: 'Needs You', subtitle: 'Jobs needing action', value: attention.data.value?.jobs ?? null, to: '/manager/jobs', icon: ClipboardList, tone: 'orange' },
-  { key: 'active', label: 'In Progress', subtitle: 'Jobs active', value: counts.data.value?.counts?.active_jobs ?? null, to: '/manager/jobs', icon: Settings2, tone: 'charcoal' },
+  { key: 'active', label: 'In Progress', subtitle: 'Jobs active', value: activeJobCount(jobsResource.data.value ? jobs.value : null), to: '/manager/jobs', icon: Settings2, tone: 'charcoal' },
   { key: 'completed', label: 'Completed', subtitle: 'This week', value: completedThisWeek(jobsResource.data.value ? jobs.value : null, dashboardNow.value), to: '/manager/jobs', icon: CheckCircle2, tone: 'green' },
   { key: 'overdue', label: 'Overdue', subtitle: 'Needs attention', value: jobsResource.data.value ? jobs.value.filter((row) => isOverdue(row)).length : null, to: '/manager/jobs', icon: CircleAlert, tone: 'red' },
-  { key: 'messages', label: 'New Messages', subtitle: 'Unread', value: counts.data.value?.counts?.unread_messages ?? null, to: '/manager/messages', icon: MessageCircle, tone: 'purple' },
+  { key: 'messages', label: 'Unread Notifications', subtitle: 'Unread', value: unreadNotificationCount(counts.data.value), to: '/manager/notifications', icon: MessageCircle, tone: 'purple' },
 ])
 
 function selectJob(id: number) {

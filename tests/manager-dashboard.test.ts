@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import {
-  activityItems, completedThisWeek, formatClock, formatQuantity, isOverdue, jobCode,
+  activeJobCount, activityItems, completedThisWeek, formatClock, formatQuantity, isOverdue, jobCode,
   managerStages, needsYou, nextAction, overdueSeconds, productionSteps, progressPercent,
-  productFor, quantityFor, remainingClock, remainingLabel, weekStartNairobi,
+  productFor, quantityFor, remainingClock, remainingLabel, unreadNotificationCount, weekStartNairobi,
 } from '../app/utils/managerDashboard'
 
 const stages = [
@@ -50,6 +50,24 @@ describe('manager dashboard projections', () => {
     expect(weekStartNairobi(mondayJustAfterMidnight).toISOString()).toBe('2026-12-27T21:00:00.000Z')
     const sundayNight = new Date('2026-12-27T20:00:00Z') // Sunday 23:00 in Nairobi
     expect(weekStartNairobi(sundayNight).toISOString()).toBe('2026-12-20T21:00:00.000Z')
+  })
+
+  it('uses the backend unread notification field and never invents unread messages', () => {
+    expect(unreadNotificationCount({ counts: { unread_notifications: 4, unread_messages: 99 } })).toBe(4)
+    expect(unreadNotificationCount({ counts: { unread_messages: 99 } })).toBeNull()
+    expect(unreadNotificationCount(null)).toBeNull()
+  })
+
+  it('counts active jobs from the selected role’s own list', () => {
+    const rows = [
+      { id: 1, status: 'in_production' },
+      { id: 2, status: 'completed' },
+      { id: 3, status: 'cancelled' },
+      { id: 4, status: 'disputed' },
+    ]
+    expect(activeJobCount(rows)).toBe(2)
+    expect(activeJobCount([])).toBe(0)
+    expect(activeJobCount(null)).toBeNull()
   })
 
   it('counts only real completions in the current Nairobi week', () => {

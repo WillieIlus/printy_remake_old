@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { projectDashboardRow, projectDashboardRows } from '../app/utils/workspaceDashboard'
+import { activityItems } from '../app/utils/managerDashboard'
 
 const SHOP = 'Zebrafin Secret Press'
 const CLIENT = 'Quillon Privateer'
@@ -86,5 +87,46 @@ describe('buyer and printer dashboard privacy projections', () => {
     expect(projectDashboardRows('buyer', null)).toEqual([])
     expect(projectDashboardRows('printer', [source(), null])).toHaveLength(2)
     expect(projectDashboardRow('buyer', { id: 1, body: 'private', recipient_id: 2 })).toEqual({ id: 1 })
+    for (const thread of [{ title: 'not a collection' }, 'private message', 42, null]) {
+      expect(projectDashboardRow('printer', { ...source(), thread }).thread).toEqual([])
+    }
+  })
+
+  it('keeps printer activity to safe fields and redacts embedded identities', () => {
+    const thread = [{
+      id: 'stage-1',
+      type: 'stage',
+      at: '2026-12-25T10:00:00Z',
+      title: `Production update for ${CLIENT} at ${SHOP}`,
+      body: `Private message for ${CLIENT}`,
+      actor: { name: CLIENT, role: 'client' },
+      metadata: { client_total: CLIENT_TOTAL },
+      stage: 'production',
+    }]
+    const row = projectDashboardRow('printer', { ...source(), thread })
+    expect(row.thread).toHaveLength(1)
+    expect(row.thread[0].title).toBe('Production update for [hidden] at [hidden]')
+    expect(row.thread[0].stage).toBe('production')
+    expect(row.thread[0].body).toBeUndefined()
+    expect(row.thread[0].actor).toBeUndefined()
+    expect(row.thread[0].metadata).toBeUndefined()
+    expect(text(row.thread)).not.toContain(CLIENT)
+    expect(text(row.thread)).not.toContain(SHOP)
+    expect(text(row.thread)).not.toContain(CLIENT_TOTAL)
+
+    const activity = activityItems(row, 'printer')
+    expect(activity).toHaveLength(1)
+    expect(activity[0]).toMatchObject({
+      id: 'stage-1', type: 'stage', at: '2026-12-25T10:00:00Z',
+      title: 'Production update for [hidden] at [hidden]', stage: 'production',
+    })
+    expect(activity[0].body).toBeUndefined()
+    expect(activity[0].actor).toBeUndefined()
+    expect(activity[0].metadata).toBeUndefined()
+
+    const buyer = projectDashboardRow('buyer', { ...source(), thread })
+    expect(buyer.thread).toBeUndefined()
+    const admin = projectDashboardRow('admin', { ...source(), thread })
+    expect(admin.thread[0].body).toBe(`Private message for ${CLIENT}`)
   })
 })

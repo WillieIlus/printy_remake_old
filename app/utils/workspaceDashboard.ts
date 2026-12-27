@@ -1,4 +1,4 @@
-export type WorkspaceRole = 'buyer' | 'printer'
+export type WorkspaceRole = 'buyer' | 'printer' | 'admin'
 
 /**
  * Dashboard rows are a presentation boundary, not a second copy of the API.
@@ -14,6 +14,8 @@ const ROW_KEYS = new Set([
   'attention', 'timing', 'is_late', 'lateness_minutes',
 ])
 const BUYER_KEYS = new Set([...ROW_KEYS, 'manager_name'])
+// The printer card has a server-filtered thread. It is projected separately
+// below; buyer cards must not inherit it.
 const PRINTER_KEYS = new Set(ROW_KEYS)
 
 // These are deliberately broader than the fields rendered by this component.
@@ -161,9 +163,32 @@ function projectValue(value: unknown, secrets: Set<string>, key = ''): unknown {
   return value
 }
 
+/**
+ * Printer activity is intentionally smaller than the manager/buyer thread.
+ * The API has already filtered the event types; this allowlist also keeps
+ * message bodies, actor identities and metadata out of the dashboard boundary.
+ */
+function projectPrinterThread(value: unknown, secrets: Set<string>): Record<string, any>[] {
+  if (!Array.isArray(value)) return []
+  const text = (input: unknown) => input === null || input === undefined ? '' : redactText(String(input), secrets)
+  return value
+    .filter((item) => item && typeof item === 'object' && !Array.isArray(item))
+    .map((item: any, index: number) => ({
+      id: typeof item.id === 'string' || typeof item.id === 'number' ? item.id : `activity-${index}`,
+      type: typeof item.type === 'string' ? item.type : 'note',
+      at: typeof item.at === 'string' ? item.at : null,
+      title: text(item.title),
+      stage: text(item.stage) || null,
+    }))
+    .filter((item) => Boolean(item.title))
+}
+
 /** Project one row for a role, including nested card/ticket sentinel redaction. */
 export function projectDashboardRow(role: WorkspaceRole, row: any): Record<string, any> {
   const source = row && typeof row === 'object' && !Array.isArray(row) ? row : {}
+  // Admin is the server-authorized operations view. It is not a public
+  // projection and must retain the fields needed by the admin detail card.
+  if (role === 'admin') return { ...source }
   const allowed = role === 'buyer' ? BUYER_KEYS : PRINTER_KEYS
   const secrets = privateValues(source, role)
   const projected: Record<string, unknown> = {}
@@ -171,6 +196,14 @@ export function projectDashboardRow(role: WorkspaceRole, row: any): Record<strin
     const normalized = key.toLowerCase()
     if (!allowed.has(normalized) || BUYER_PRIVATE_KEYS.has(normalized) || PRINTER_PRIVATE_KEYS.has(normalized)) continue
     projected[key] = projectValue(value, secrets, normalized)
+  }
+  if (role === 'printer' && Object.prototype.hasOwnProperty.call(source, 'thread')) {
+    // A printer may know its own shop, but a thread must never disclose another
+    // shop or a client name embedded in an event label. Handle every thread
+    // shape here so malformed values cannot fall through the generic projector.
+    const threadSecrets = new Set(secrets)
+    collectPrivateValues(source, SHOP_IDENTITY_KEYS, threadSecrets)
+    projected.thread = projectPrinterThread(source.thread, threadSecrets)
   }
   return projected as Record<string, any>
 }

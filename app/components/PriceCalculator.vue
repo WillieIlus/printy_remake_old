@@ -546,7 +546,7 @@ async function submit() {
                   <div class="upload-copy">
                     <p class="upload-title">{{ artwork ? artwork.filename : 'Have artwork ready?' }}</p>
                     <p class="upload-note">PDF, AI, PNG or JPG — print-ready files preferred.</p>
-                    <a v-if="artworkUrl" :href="artworkUrl" target="_blank" rel="noopener" class="upload-note underline">View saved artwork</a>
+                    <FilePreviewLink v-if="artworkUrl" :url="artworkUrl" :download-url="artworkUrl" :name="artwork?.filename || 'Saved artwork'" label="View saved artwork" />
                   </div>
                   <label class="upload-button">
                     <Upload :size="14" />{{ uploading.busy.value ? 'Uploading…' : artwork ? 'Replace file' : 'Upload artwork' }}
@@ -606,7 +606,7 @@ async function submit() {
               <span class="corner-ribbon">Recommended</span>
               <span v-if="managerId === m.public_id" class="your-stamp">Your manager</span>
               <div class="manager-top">
-                <span class="avatar" aria-hidden="true"><img v-if="m.photo_url" :src="fileUrl(m.photo_url)" alt="" style="width: 100%; height: 100%; border-radius: inherit; object-fit: cover"><template v-else>{{ initials(m.display_name) }}</template></span>
+                <span class="avatar"><PreviewableImage v-if="m.photo_url" class="h-full w-full" :src="m.photo_url" :name="m.display_name" force-image image-class="h-full w-full rounded-full object-cover"><template #fallback>{{ initials(m.display_name) }}</template></PreviewableImage><template v-else>{{ initials(m.display_name) }}</template></span>
                 <div class="who">
                   <p class="manager-name">{{ m.display_name }}</p>
                   <div class="trust-row">
@@ -634,7 +634,7 @@ async function submit() {
             <div v-if="shown.length > 1" class="smalls" :class="{ one: shown.length === 2 }">
               <article v-for="m in shown.slice(1)" :key="m.public_id" class="manager-card small" :class="{ 'is-chosen': managerId === m.public_id }">
                 <div class="manager-top">
-                  <span class="avatar" aria-hidden="true"><img v-if="m.photo_url" :src="fileUrl(m.photo_url)" alt="" style="width: 100%; height: 100%; border-radius: inherit; object-fit: cover"><template v-else>{{ initials(m.display_name) }}</template></span>
+                  <span class="avatar"><PreviewableImage v-if="m.photo_url" class="h-full w-full" :src="m.photo_url" :name="m.display_name" force-image image-class="h-full w-full rounded-full object-cover"><template #fallback>{{ initials(m.display_name) }}</template></PreviewableImage><template v-else>{{ initials(m.display_name) }}</template></span>
                   <div class="who">
                     <p class="manager-name">{{ m.display_name }}</p>
                     <div class="trust-row">

@@ -13,6 +13,8 @@ export type ChatMessage = {
   readAt: string | null
   seenAt: string | null
   pending?: boolean
+  /** Authorized attachment metadata returned with the message. */
+  attachments?: any[]
 }
 export type Chat = {
   /** The same key printy_api uses in me/contacts/: "job:5:client" or "quote:7". */
@@ -28,6 +30,8 @@ export type Chat = {
   at: string
   /** Quotes only: the offer that replies are attached to. */
   responseId?: number
+  /** Files shared by an authorized job or quote conversation. */
+  files?: any[]
 }
 
 /** The other person, before me/contacts/ gives a name. */
@@ -41,6 +45,9 @@ const PEOPLE: Record<UiRole, Record<string, string>> = {
 /** Map only timestamps returned by the authorized API projection. */
 function chatMessage(message: any, mine: boolean): ChatMessage {
   const readAt = message.read_at || message.seen_at || null
+  const attachments = Array.isArray(message.attachments)
+    ? message.attachments
+    : Array.isArray(message.metadata?.attachments) ? message.metadata.attachments : []
   return {
     id: Number(message.id),
     body: message.body ?? message.message ?? '',
@@ -51,6 +58,7 @@ function chatMessage(message: any, mine: boolean): ChatMessage {
     deliveredAt: message.delivered_at || null,
     readAt,
     seenAt: message.seen_at || readAt,
+    attachments,
   }
 }
 
@@ -59,6 +67,7 @@ const isUnread = (m: ChatMessage) => !m.mine && !m.readAt
 /** One job holds one conversation per audience: the client's and the printer's never mix. */
 export function jobChats(role: UiRole, id: number, bundle: any, names: Record<string, string | undefined> = {}, topic = '', at = ''): Chat[] {
   const all = (bundle?.stages || []).flatMap((stage: any) => stage.messages || [])
+  const sharedFiles = Array.isArray(bundle?.files) ? bundle.files : []
   return (bundle?.audiences || []).map((a: any) => {
     const messages: ChatMessage[] = all.filter((m: any) => m.audience === a.key)
       .map((m: any) => chatMessage(m, !!m.is_mine))
@@ -71,6 +80,7 @@ export function jobChats(role: UiRole, id: number, bundle: any, names: Record<st
       unread: role === 'admin' ? 0 : messages.filter(isUnread).length,
       canReply: role !== 'admin' && !!a.can_reply,
       at: messages.at(-1)?.at || at,
+      files: Array.isArray(a.files) ? a.files : sharedFiles,
     }
   })
 }
@@ -103,6 +113,7 @@ export function mergeQuoteMessage(chat: Chat, role: UiRole, payload: any): Chat 
       deliveredAt: current.deliveredAt || message.deliveredAt,
       readAt: current.readAt || message.readAt,
       seenAt: current.seenAt || message.seenAt,
+      attachments: current.attachments?.length ? current.attachments : message.attachments,
     } : message)
   }
   chat.messages = [...byId.values()].sort((a, b) => a.at.localeCompare(b.at) || a.id - b.id)
@@ -115,6 +126,8 @@ export const quoteThread = (quote: any) => quote?.responses?.find((r: any) => r.
 const canReplyToQuote = (quote: any) => ['sent', 'revised', 'modified', 'accepted'].includes(quote?.latest_response?.status)
 
 export function quoteChat(role: UiRole, quote: any): Chat {
+  const artworkFiles = Array.isArray(quote.artwork?.files) ? quote.artwork.files : []
+  const attachments = Array.isArray(quote.attachments) ? quote.attachments : []
   return {
     key: `quote:${quote.id}`, id: quote.id, audience: '',
     name: (role === 'manager' ? quote.customer_name : quote.assigned_manager?.display_name) || PEOPLE[role].client!,
@@ -125,6 +138,7 @@ export function quoteChat(role: UiRole, quote: any): Chat {
     canReply: canReplyToQuote(quote),
     at: quote.updated_at || quote.created_at || '',
     responseId: quote.latest_response?.id,
+    files: artworkFiles.length ? artworkFiles : attachments,
   }
 }
 

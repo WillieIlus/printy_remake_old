@@ -1,6 +1,7 @@
 import type { Ref } from 'vue'
 import { safeNextPath } from '~/utils/auth'
 import { apiErrorMessage } from '~/utils/errors'
+import { localUrl, originOf } from '~/utils/format'
 
 type Options = { method?: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE'; body?: any; query?: Record<string, any> }
 

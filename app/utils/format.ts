@@ -11,6 +11,53 @@ export function dateTime(value?: string | null) {
   return Number.isNaN(d.getTime()) ? String(value) : d.toLocaleString('en-KE', { dateStyle: 'medium', timeStyle: 'short' })
 }
 
+/**
+ * A compact, ticking age for cards and notifications.  The parentheses are
+ * part of the label so a row can show exactly “(30 seconds ago)” without
+ * adding punctuation of its own.  Future dates use the same unit format.
+ */
+export function relativeTime(value?: string | null, now: Date | number | string = new Date()) {
+  if (!value) return ''
+  const date = new Date(value)
+  const current = now instanceof Date ? new Date(now.getTime()) : new Date(now)
+  if (Number.isNaN(date.getTime()) || Number.isNaN(current.getTime())) return ''
+  const difference = current.getTime() - date.getTime()
+  if (Math.abs(difference) < 5_000) return '(just now)'
+  const future = difference < 0
+  const seconds = Math.floor(Math.abs(difference) / 1000)
+  const units: [string, number][] = [
+    ['year', 365 * 24 * 60 * 60],
+    ['month', 30 * 24 * 60 * 60],
+    ['week', 7 * 24 * 60 * 60],
+    ['day', 24 * 60 * 60],
+    ['hour', 60 * 60],
+    ['minute', 60],
+    ['second', 1],
+  ]
+  const [unit, size] = units.find(([, unitSeconds]) => seconds >= unitSeconds) || units.at(-1)!
+  const amount = Math.max(1, Math.floor(seconds / size))
+  const label = `${amount} ${unit}${amount === 1 ? '' : 's'}`
+  return future ? `(in ${label})` : `(${label} ago)`
+}
+
+/** Compact relative label used by the shared AgoTime component. */
+export function timeAgo(value?: string | null, now: number = Date.now()) {
+  if (!value) return ''
+  const t = new Date(value).getTime()
+  if (Number.isNaN(t)) return String(value)
+  const s = Math.floor((now - t) / 1000)
+  if (s < 15) return 'just now'
+  if (s < 60) return `${s} seconds ago`
+  const m = Math.floor(s / 60)
+  if (m < 60) return m === 1 ? '1 minute ago' : `${m} minutes ago`
+  const h = Math.floor(m / 60)
+  if (h < 24) return h === 1 ? '1 hour ago' : `${h} hours ago`
+  const d = Math.floor(h / 24)
+  if (d === 1) return '1 day ago'
+  if (d < 7) return `${d} days ago`
+  return dateTime(value)
+}
+
 export function words(value?: string | null) {
   if (!value) return ''
   const text = String(value).replace(/[_-]+/g, ' ')

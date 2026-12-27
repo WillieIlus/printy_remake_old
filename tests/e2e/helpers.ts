@@ -14,7 +14,10 @@ export async function signIn(page: Page, role: string, replies: Record<string, u
     const request = route.request()
     const path = new URL(request.url()).pathname.replace('/api/', '')
     if (request.method() === 'POST') posted[path] = request.postDataJSON()
-    const body = path === 'auth/me/' ? USERS[role] : replies[path] ?? (path === 'manager-money/summary/' ? { totals: {} } : {})
+    const reply = replies[path]
+    const body = path === 'auth/me/'
+      ? (typeof reply === 'function' ? reply() : reply ?? USERS[role])
+      : reply ?? (path === 'manager-money/summary/' ? { totals: {} } : {})
     return route.fulfill({
       json: body,
       headers: { 'access-control-allow-origin': request.headers().origin || '*', 'access-control-allow-credentials': 'true' },

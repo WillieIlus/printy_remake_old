@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { appRoute, handoverCode, initials, jobStage, localUrl, makeHandoverCode, mentions, matchProduct, money, normalisePhone, originOf, PHONE_PATTERN, printerStage, productName, quoteStatus, tone, words } from '../app/utils/format'
+import { appRoute, handoverCode, initials, jobStage, localUrl, makeHandoverCode, mentions, matchProduct, money, normalisePhone, originOf, PHONE_PATTERN, printerStage, productName, quoteStatus, relativeTime, tone, words } from '../app/utils/format'
 
 describe('money', () => {
   it('keeps cents only when there are any', () => {
@@ -105,5 +105,19 @@ describe('stage badges', () => {
     expect(printerStage(job('none'))).toEqual({ status: 'qc', label: 'Quality check' })
     expect(printerStage(job('completed')).label).toBe('Finishing')
     expect(tone('qc')).toBe('status-amber')
+  })
+})
+
+describe('relativeTime', () => {
+  const now = new Date('2026-12-25T00:01:30Z')
+  it('shows the requested seconds age with parentheses', () => {
+    expect(relativeTime('2026-12-25T00:01:00Z', now)).toBe('(30 seconds ago)')
+    expect(relativeTime('2026-12-25T00:00:30Z', now)).toBe('(1 minute ago)')
+  })
+  it('handles recent, future and invalid values without inventing a date', () => {
+    expect(relativeTime('2026-12-25T00:01:28Z', now)).toBe('(just now)')
+    expect(relativeTime('2026-12-25T00:02:00Z', now)).toBe('(in 30 seconds)')
+    expect(relativeTime('not-a-date', now)).toBe('')
+    expect(relativeTime(null, now)).toBe('')
   })
 })

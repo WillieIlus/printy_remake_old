@@ -1,0 +1,2359 @@
+diff --git a/accounts/services/manager_eligibility.py b/accounts/services/manager_eligibility.py
+new file mode 100644
+index 0000000..37c6801
+--- /dev/null
++++ b/accounts/services/manager_eligibility.py
+@@ -0,0 +1,82 @@
++"""Canonical manager account classification and assignment eligibility.
++
++There are two related but different questions:
++
++* ``is_real_manager`` answers whether an account is a recorded person rather
++  than the Printy queue.  It deliberately does not require current verification:
++  a legacy assignment must remain identifiable if a manager is later suspended.
++* ``is_assignable_manager`` adds the active/verified checks required before a
++  new request can be routed to that person.
++
++Keeping those questions separate prevents a new assignment gate from erasing
++historical buyer ownership or manager metrics.  System/house accounts are
++queues, never people, even when their profile also has verification flags.
++"""
++from __future__ import annotations
++
++from accounts.services.roles import (
++    has_role,
++    user_can_manage_clients,
++    user_can_source_jobs,
++)
++from accounts.services.system_accounts import is_system_account
++
++
++def is_real_manager(user) -> bool:
++    """Return whether *user* is a non-queue manager/person account.
++
++    Verification and current active status are intentionally not part of this
++    historical identity check.  New routing uses :func:`is_assignable_manager`.
++    A production-only shop owner is not a manager merely because Printy stores
++    its id in a legacy ``assigned_manager`` column.
++    """
++    if user is None or getattr(user, "pk", None) is None:
++        return False
++    if is_system_account(user):
++        return False
++    if not (
++        has_role(user, "partner")
++        or bool(getattr(user, "partner_profile_enabled", False))
++    ):
++        return False
++    return bool(
++        user_can_manage_clients(user)
++        or user_can_source_jobs(user)
++        or bool(getattr(user, "partner_profile_enabled", False))
++    )
++
++
++def is_verified_active_manager(user) -> bool:
++    """Return the canonical active, verified, non-queue manager predicate.
++
++    Queue/system accounts are not managers even if a seeded profile happens to
++    carry verification flags. Historical identity and new assignment eligibility
++    remain separate through :func:`is_real_manager` and :func:`is_assignable_manager`.
++    """
++    if user is None or not getattr(user, "is_active", False):
++        return False
++    if not is_real_manager(user) or not has_role(user, "partner"):
++        return False
++
++    from accounts.models import UserProfile
++
++    profile = UserProfile.objects.filter(user=user).only(
++        "manager_verified", "broker_profile_active"
++    ).first()
++    return bool(
++        profile
++        and profile.manager_verified
++        and profile.broker_profile_active
++    )
++
++
++def is_assignable_manager(user) -> bool:
++    """Whether a new request may be routed to this real manager now."""
++    return bool(is_real_manager(user) and is_verified_active_manager(user))
++
++
++__all__ = [
++    "is_assignable_manager",
++    "is_real_manager",
++    "is_verified_active_manager",
++]
+diff --git a/accounts/test_demo_seed_roles.py b/accounts/test_demo_seed_roles.py
+index 975181c..1a91fa4 100644
+--- a/accounts/test_demo_seed_roles.py
++++ b/accounts/test_demo_seed_roles.py
+@@ -2,7 +2,9 @@ from django.core.management import call_command
+ from django.test import TestCase, override_settings
+ 
+ from accounts.models import User
++from accounts.services.manager_eligibility import is_assignable_manager, is_real_manager
+ from accounts.services.roles import resolve_user_roles
++from accounts.services.system_accounts import is_system_account
+ 
+ 
+ @override_settings(PASSWORD_HASHERS=["django.contrib.auth.hashers.MD5PasswordHasher"])
+@@ -19,6 +21,9 @@ class DemoSeedRolesTestCase(TestCase):
+         self.assertFalse(manager.is_staff)
+         self.assertFalse(manager.is_superuser)
+         self.assertEqual(resolve_user_roles(manager), ["partner"])
++        self.assertFalse(is_system_account(manager))
++        self.assertTrue(is_real_manager(manager))
++        self.assertTrue(is_assignable_manager(manager))
+ 
+         self.assertFalse(shop.is_staff)
+         self.assertFalse(shop.is_superuser)
+diff --git a/api/admin_desk_views.py b/api/admin_desk_views.py
+index 91bc206..d32b71f 100644
+--- a/api/admin_desk_views.py
++++ b/api/admin_desk_views.py
+@@ -21,12 +21,14 @@ from rest_framework.views import APIView
+ 
+ from accounts.models import User
+ from accounts.services.capabilities import get_account_capabilities
++from accounts.services.manager_eligibility import is_real_manager
+ from accounts.services.roles import build_auth_role_payload
+ from api.admin_audit import admin_audit_history, last_admin_audit
+ from api.admin_ops_views import (
+     _custody_row,
+     _dispute_row,
+     _job_amounts,
++    _manager_profile_for_user,
+     _manager_row,
+     _manager_status,
+     _printer_row,
+@@ -52,7 +54,6 @@ from quotes.models import Quote, QuoteRequest
+ from shops.models import Shop
+ 
+ ADMIN_PERMISSIONS = [IsAuthenticated, IsSuperUser]
+-MANAGER_ROLES = {User.Role.PARTNER, User.Role.BROKER}
+ DISPUTE_EXCEPTION = str(ManagedJobExceptionStatus.DISPUTE_OPEN)
+ DISPUTED_STATUS = str(ManagedJobStatus.DISPUTED)
+ 
+@@ -144,6 +145,9 @@ def _job_brief(job: ManagedJob) -> dict:
+ 
+ 
+ def _quote_request_brief(qr: QuoteRequest) -> dict:
++    from quotes.manager_ownership import manager_ownership_payload
++
++    ownership = manager_ownership_payload(qr)
+     return {
+         "id": qr.id,
+         "reference": qr.request_reference or f"QR-{qr.id}",
+@@ -156,6 +160,10 @@ def _quote_request_brief(qr: QuoteRequest) -> dict:
+         "created_by_name": _user_display(getattr(qr, "created_by", None)),
+         "assigned_manager_id": qr.assigned_manager_id,
+         "assigned_manager_name": _user_display(getattr(qr, "assigned_manager", None)),
++        "manager_response_state": ownership["state"],
++        "manager_response_by": ownership["response_by"],
++        "manager_responded_at": _iso(qr.manager_responded_at),
++        "manager_first_response_seconds": ownership["first_response_seconds"],
+         "shop_id": qr.shop_id,
+         "shop_name": getattr(getattr(qr, "shop", None), "name", "") or "",
+         "created_at": _iso(qr.created_at),
+@@ -293,7 +301,7 @@ def _user_row_factory(email_verified_ids: set[int]):
+             for shop in shops
+         ]
+         manager_status = None
+-        if user.role in MANAGER_ROLES:
++        if is_real_manager(user):
+             manager_status = _manager_status(profile) if profile is not None else "pending"
+         verification_status = manager_status
+         if verification_status is None and shop_rows:
+@@ -489,7 +497,7 @@ class AdminUserDetailView(APIView):
+                 "managed_jobs": [_job_brief(job) for job in jobs],
+                 "payments": [_payment_brief(payment) for payment in payments],
+                 "payouts": [_payout_brief(payout) for payout in payouts],
+-                "can_toggle_broker_active": user.role in MANAGER_ROLES,
++                "can_toggle_broker_active": is_real_manager(user),
+                 "audit_history": _admin_audit_entries(profile) if profile is not None else [],
+             }
+         )
+@@ -1260,14 +1268,7 @@ class AdminManagerVerificationDetailView(APIView):
+     permission_classes = ADMIN_PERMISSIONS
+ 
+     def get(self, request, user_id):
+-        from accounts.models import UserProfile
+-
+-        profile = get_object_or_404(
+-            UserProfile.objects.select_related("user", "origin_manager").filter(
+-                user__role__in=MANAGER_ROLES
+-            ),
+-            user_id=user_id,
+-        )
++        profile = _manager_profile_for_user(user_id)
+         user = profile.user
+         base = _manager_row(profile)
+         jobs = list(
+diff --git a/api/admin_ops_views.py b/api/admin_ops_views.py
+index 2bc4a84..584b5a2 100644
+--- a/api/admin_ops_views.py
++++ b/api/admin_ops_views.py
+@@ -8,6 +8,7 @@ from django.conf import settings
+ from django.core.exceptions import ValidationError
+ from django.db import transaction
+ from django.db.models import Q, Sum
++from django.http import Http404
+ from django.shortcuts import get_object_or_404
+ from django.utils import timezone
+ from rest_framework import status
+@@ -16,6 +17,10 @@ from rest_framework.response import Response
+ from rest_framework.views import APIView
+ 
+ from accounts.models import User, UserProfile
++from accounts.services.manager_eligibility import (
++    is_assignable_manager,
++    is_real_manager,
++)
+ from api.admin_audit import admin_audit_history, last_admin_audit, record_admin_audit
+ from api.admin_pagination import paginate_rows
+ from api.permissions import IsSuperUser
+@@ -38,6 +43,39 @@ from shops.models import Shop
+ 
+ MANAGER_ROLES = [User.Role.PARTNER, User.Role.BROKER]
+ ADMIN_PERMISSIONS = [IsAuthenticated, IsSuperUser]
++
++
++def _manager_profiles(*, active_only: bool = True) -> list[UserProfile]:
++    """Return real manager profiles using the same account rules as routing.
++
++    The broad database filter keeps hybrid partner profiles (whose primary role
++    may still be client or production); the Python predicate excludes queues and
++    profiles without an actual manager capability.
++    """
++    profiles = UserProfile.objects.select_related("user").filter(
++        is_system_account=False,
++    ).filter(
++        Q(user__role__in=MANAGER_ROLES) | Q(user__partner_profile_enabled=True)
++    )
++    if active_only:
++        profiles = profiles.filter(user__is_active=True)
++    return [
++        profile
++        for profile in profiles.order_by("user__email", "id")
++        if is_real_manager(profile.user)
++    ]
++
++
++def _manager_profile_for_user(user_id: int, *, for_update: bool = False) -> UserProfile:
++    queryset = UserProfile.objects.select_related("user")
++    if for_update:
++        queryset = queryset.select_for_update()
++    profile = get_object_or_404(
++        queryset, user_id=user_id, is_system_account=False
++    )
++    if not is_real_manager(profile.user):
++        raise Http404("Manager profile not found")
++    return profile
+ HOLD_PAYMENT_STATUSES = {
+     ManagedJobPaymentStatus.CONFIRMED,
+     ManagedJobPaymentStatus.RELEASE_READY,
+@@ -55,10 +93,10 @@ def _money(value) -> str | None:
+ 
+ 
+ def _manager_status(profile: UserProfile) -> str:
+-    if profile.manager_verified:
+-        return "verified"
+     if not profile.broker_profile_active:
+         return "rejected"
++    if profile.manager_verified:
++        return "verified"
+     return "pending"
+ 
+ 
+@@ -117,26 +155,27 @@ class AdminManagerVerificationListView(APIView):
+ 
+     def get(self, request):
+         requested = str(request.query_params.get("status") or "all").lower()
+-        profiles = UserProfile.objects.select_related("user").filter(
+-            user__role__in=MANAGER_ROLES,
+-            user__is_active=True,
+-            is_system_account=False,
+-        ).order_by("user__email")
+-        if requested == "pending":
+-            profiles = profiles.filter(manager_verified=False, broker_profile_active=True)
+-        elif requested == "verified":
+-            profiles = profiles.filter(manager_verified=True)
+-        elif requested == "rejected":
+-            profiles = profiles.filter(manager_verified=False, broker_profile_active=False)
+-        search = str(request.query_params.get("search") or "").strip()
++        profiles = _manager_profiles(active_only=True)
++        if requested in {"pending", "verified", "rejected"}:
++            profiles = [
++                profile for profile in profiles
++                if _manager_status(profile) == requested
++            ]
++        search = str(request.query_params.get("search") or "").strip().casefold()
+         if search:
+-            profiles = profiles.filter(
+-                Q(user__name__icontains=search)
+-                | Q(user__email__icontains=search)
+-                | Q(phone__icontains=search)
+-                | Q(city__icontains=search)
+-                | Q(manager_speciality__icontains=search)
+-            ).distinct()
++            profiles = [
++                profile for profile in profiles
++                if any(
++                    search in str(value or "").casefold()
++                    for value in (
++                        profile.user.name,
++                        profile.user.email,
++                        profile.phone,
++                        profile.city,
++                        profile.manager_speciality,
++                    )
++                )
++            ]
+         return paginate_rows(request, profiles, _manager_row)
+ 
+ 
+@@ -145,11 +184,7 @@ class AdminManagerVerificationDecisionView(APIView):
+ 
+     @transaction.atomic
+     def post(self, request, user_id):
+-        profile = get_object_or_404(
+-            UserProfile.objects.select_for_update().select_related("user"),
+-            user_id=user_id,
+-            user__role__in=MANAGER_ROLES,
+-        )
++        profile = _manager_profile_for_user(user_id, for_update=True)
+         decision = str(request.data.get("decision") or "").lower()
+         reason = str(request.data.get("reason") or "").strip()
+         if decision not in {"approve", "reject"}:
+@@ -634,11 +669,7 @@ class AdminReportingView(APIView):
+     permission_classes = ADMIN_PERMISSIONS
+ 
+     def get(self, request):
+-        manager_profiles = UserProfile.objects.filter(
+-            user__role__in=MANAGER_ROLES,
+-            user__is_active=True,
+-            is_system_account=False,
+-        )
++        manager_profiles = _manager_profiles(active_only=True)
+         shops = Shop.objects.all()
+         jobs = ManagedJob.objects.all()
+         quote_requests = QuoteRequest.objects.all()
+@@ -646,6 +677,51 @@ class AdminReportingView(APIView):
+         payouts = ManagedJobPayout.objects.all()
+         payments = Payment.objects.all()
+ 
++        from quotes.manager_ownership import (
++            OVERDUE,
++            effective_manager,
++            manager_display_name,
++            manager_response_state,
++            manager_trial_metrics,
++            refresh_overdue_quote_requests,
++        )
++
++        now = timezone.now()
++        refresh_overdue_quote_requests(now=now)
++        trial_managers = [
++            profile.user
++            for profile in manager_profiles
++            if is_assignable_manager(profile.user)
++        ]
++        ownership_metrics = manager_trial_metrics(
++            quote_requests, managers=trial_managers, now=now
++        )
++        overdue_requests = []
++        for quote_request in quote_requests.select_related(
++            "assigned_manager", "created_by_manager"
++        ):
++            if manager_response_state(quote_request, now=now) != OVERDUE:
++                continue
++            manager = effective_manager(quote_request)
++            overdue_requests.append(
++                {
++                    "id": quote_request.id,
++                    "reference": quote_request.request_reference or f"QR-{quote_request.id}",
++                    "customer_name": quote_request.customer_name or "",
++                    "manager_id": manager.id if manager else None,
++                    "manager_name": manager_display_name(manager),
++                    "response_by": (
++                        quote_request.expected_manager_response_by.isoformat()
++                        if quote_request.expected_manager_response_by
++                        else None
++                    ),
++                    "created_at": quote_request.created_at.isoformat()
++                    if quote_request.created_at
++                    else None,
++                }
++            )
++        overdue_requests.sort(key=lambda row: row["response_by"] or "")
++
+         quote_status_counts = {label: 0 for label in CANONICAL_STATUSES}
+         for quote in quotes.only("status", "client_quote_status", "expires_at"):
+             quote_status_counts[canonical_status_for_quote(quote)] += 1
+@@ -669,11 +745,17 @@ class AdminReportingView(APIView):
+         return Response(
+             {
+                 "generated_at": timezone.now().isoformat(),
++                "manager_ownership": {
++                    "overdue_count": len(overdue_requests),
++                    "overdue_requests": overdue_requests[:100],
++                    "unmatched_count": ownership_metrics["unmatched_count"],
++                    "trial": ownership_metrics,
++                },
+                 "managers": {
+-                    "total": manager_profiles.count(),
+-                    "pending": manager_profiles.filter(manager_verified=False, broker_profile_active=True).count(),
+-                    "verified": manager_profiles.filter(manager_verified=True).count(),
+-                    "rejected": manager_profiles.filter(manager_verified=False, broker_profile_active=False).count(),
++                    "total": len(manager_profiles),
++                    "pending": sum(_manager_status(profile) == "pending" for profile in manager_profiles),
++                    "verified": sum(_manager_status(profile) == "verified" for profile in manager_profiles),
++                    "rejected": sum(_manager_status(profile) == "rejected" for profile in manager_profiles),
+                 },
+                 "printers": {
+                     "total": shops.count(),
+diff --git a/api/dashboard_views.py b/api/dashboard_views.py
+index 5607946..3c2490d 100644
+--- a/api/dashboard_views.py
++++ b/api/dashboard_views.py
+@@ -1181,6 +1181,9 @@ class BaseRoleDetailView(BaseDashboardHomeView):
+                 **customer_pricing,
+             }
+             latest_response_payload["response_snapshot"] = response_snapshot
++        from quotes.manager_ownership import manager_ownership_payload
++
++        ownership = manager_ownership_payload(quote_request)
+         row = {
+             "id": quote_request.id,
+             "reference": _quote_request_reference(quote_request),
+@@ -1229,6 +1232,10 @@ class BaseRoleDetailView(BaseDashboardHomeView):
+             ),
+             "assigned_manager": serialized.get("assigned_manager"),
+             "assigned_manager_name": (serialized.get("assigned_manager") or {}).get("display_name") or "",
++            "manager_ownership": ownership,
++            "manager_response_state": ownership["state"],
++            "manager_response_by": ownership["response_by"],
++            "next_step": ownership["next_step"],
+             "request_snapshot": serialized.get("request_snapshot") or {},
+             "attachments": serialized.get("attachments") or [],
+             "artwork": serialized.get("artwork") or {},
+@@ -1830,6 +1837,7 @@ class PartnerQuoteDeclineView(ManagerCapablePartnerQuoteView):
+             quote_request,
+             request.user,
+             status=JobManagerAssignment.Status.DECLINED,
++            note=reason,
+         )
+ 
+         from notifications.fanout import emit_event
+@@ -2278,7 +2286,8 @@ class PartnerQuoteSendToClientView(ManagerCapablePartnerQuoteView):
+             quote_request.status = QuoteRequest.QUOTED
+             update_fields.append("status")
+         quote_request.save(update_fields=update_fields)
+-        # Law 55: sending the quote timestamps the first manager response.
++        # Law 55: the shared hook timestamps the first manager response and also
++        # records pre-job ownership when no JobManagerAssignment exists yet.
+         from jobs.manager_assignments import mark_manager_responded_for_quote_request
+         from jobs.models import JobManagerAssignment
+ 
+diff --git a/api/permissions.py b/api/permissions.py
+index e8092bd..e7a6ffc 100644
+--- a/api/permissions.py
++++ b/api/permissions.py
+@@ -195,16 +195,15 @@ def is_verified_active_manager(user) -> bool:
+ 
+     Holding the partner role is not enough: self-service sign-up creates
+     manager *applicants*, which stay unverified (pending) until staff approve
+-    them. Rejected managers have broker_profile_active=False.
++    them. Rejected managers have broker_profile_active=False.  The shared
++    account service also applies the account active flag so this predicate and
++    quote assignment use exactly the same eligibility rule.
+     """
+-    if not has_role(user, "partner"):
+-        return False
+-    from accounts.models import UserProfile
++    from accounts.services.manager_eligibility import (
++        is_verified_active_manager as _is_verified_active_manager,
++    )
+ 
+-    profile = UserProfile.objects.filter(user=user).only(
+-        "manager_verified", "broker_profile_active"
+-    ).first()
+-    return bool(profile and profile.manager_verified and profile.broker_profile_active)
++    return _is_verified_active_manager(user)
+ 
+ 
+ MANAGER_NOT_VERIFIED_CODE = "manager_not_verified"
+diff --git a/api/test_direct_shop_submission.py b/api/test_direct_shop_submission.py
+index 7692cf1..d404793 100644
+--- a/api/test_direct_shop_submission.py
++++ b/api/test_direct_shop_submission.py
+@@ -13,6 +13,7 @@ from payments.services import mark_payment_paid
+ from pricing.choices import ChargeUnit, FinishingBillingBasis, FinishingSideMode
+ from pricing.models import FinishingRate, PlatformFeePolicy, PrintingRate
+ from pricing.services.platform_fee_policy import calculate_financial_split
++from quotes.manager_ownership import manager_ownership_payload
+ from quotes.models import CalculatorDraft, Quote, QuoteRequest
+ from shops.models import Shop
+ 
+@@ -167,6 +168,23 @@ class DirectShopSubmissionTestCase(TestCase):
+         quote = Quote.objects.get(pk=payload["quote_id"])
+         quote_request = QuoteRequest.objects.get(pk=payload["quote_request_id"])
+         self.assertEqual(quote_request.assigned_manager_id, self.shop_owner.id)
++        ownership = manager_ownership_payload(quote_request)
++        self.assertEqual(ownership["state"], "closed")
++        self.assertFalse(ownership["has_manager"])
++        self.assertEqual(ownership["manager_name"], "")
++        self.assertIsNone(ownership["response_by"])
++        self.assertEqual(quote_request.manager_response_state, "closed")
++        self.assertIsNone(quote_request.expected_manager_response_by)
++
++        detail = self.client.get(
++            f"/api/dashboard/client/quotes/{quote_request.id}/",
++            HTTP_X_PRINTY_ACTIVE_ROLE="client",
++        )
++        self.assertEqual(detail.status_code, 200, detail.content)
++        quote_payload = detail.json()["quote"]
++        self.assertIsNone(quote_payload["assigned_manager"])
++        self.assertEqual(quote_payload["manager_ownership"]["state"], "closed")
++        self.assertFalse(quote_payload["manager_ownership"]["has_manager"])
+         self.assertEqual(quote.production_option.shop_id, self.shop.id)
+         production_cost = quote.production_option.production_cost
+         expected_broker_client_price = (production_cost * Decimal("1.20")).quantize(Decimal("0.01"))
+diff --git a/api/test_manager_ownership_api.py b/api/test_manager_ownership_api.py
+new file mode 100644
+index 0000000..4ae9844
+--- /dev/null
++++ b/api/test_manager_ownership_api.py
+@@ -0,0 +1,213 @@
++from datetime import timedelta
++
++from django.test import TestCase, override_settings
++from django.utils import timezone
++from rest_framework.test import APIClient
++
++from accounts.models import User, UserProfile
++from notifications.models import Notification
++from quotes.choices import QuoteStatus
++from quotes.manager_ownership import initialize_quote_request_manager_response
++from quotes.models import CalculatorDraft, QuoteRequest
++
++
++@override_settings(MANAGER_RESPONSE_WINDOW_MINUTES=30)
++class ManagerOwnershipApiTests(TestCase):
++    def setUp(self):
++        self.buyer = User.objects.create_user(
++            email="ownership-api-buyer@example.test",
++            password="pass12345",
++            role=User.Role.CLIENT,
++            name="API Buyer",
++        )
++        self.manager = User.objects.create_user(
++            email="ownership-api-manager@example.test",
++            password="pass12345",
++            role=User.Role.PARTNER,
++            partner_profile_enabled=True,
++            name="API Manager",
++        )
++        UserProfile.objects.update_or_create(
++            user=self.manager,
++            defaults={
++                "manager_verified": True,
++                "broker_profile_active": True,
++                "accepts_new_jobs": True,
++            },
++        )
++        self.admin = User.objects.create_user(
++            email="ownership-api-admin@example.test",
++            password="pass12345",
++            role=User.Role.SUPER_ADMIN,
++            is_staff=True,
++            is_superuser=True,
++        )
++        self.buyer_api = APIClient()
++        self.buyer_api.force_authenticate(self.buyer)
++        self.manager_api = APIClient()
++        self.manager_api.force_authenticate(self.manager)
++        self.admin_api = APIClient()
++        self.admin_api.force_authenticate(self.admin)
++
++    def _draft(self):
++        response = self.buyer_api.post(
++            "/api/calculator/drafts/",
++            {
++                "title": "Ownership cards",
++                "calculator_inputs_snapshot": {
++                    "product_type": "business_card",
++                    "quantity": 100,
++                    "print_sides": "DUPLEX",
++                    "color_mode": "COLOR",
++                },
++                "pricing_snapshot": {"product_name": "Business cards", "quantity": 100, "total": 1200},
++            },
++            format="json",
++            HTTP_X_PRINTY_ACTIVE_ROLE="client",
++        )
++        self.assertEqual(response.status_code, 201, response.content)
++        return response.json()
++
++    def _submit(self, draft, *, auto=False):
++        body = {"draft_id": draft["id"], "manager_selection_mode": "printy_auto" if auto else "client_selected"}
++        if not auto:
++            body["selected_manager_id"] = self.manager.id
++        return self.buyer_api.post(
++            "/api/intake/submit/", body, format="json", HTTP_X_PRINTY_ACTIVE_ROLE="client"
++        )
++
++    def _buyer_detail(self, request_id):
++        return self.buyer_api.get(
++            f"/api/dashboard/client/quotes/{request_id}/",
++            HTTP_X_PRINTY_ACTIVE_ROLE="client",
++        )
++
++    def test_intake_and_buyer_detail_share_real_manager_and_deadline(self):
++        submitted = self._submit(self._draft())
++        self.assertEqual(submitted.status_code, 201, submitted.content)
++        body = submitted.json()
++        self.assertEqual(body["manager_name"], "API Manager")
++        self.assertIsNotNone(body["expected_response_by"])
++        self.assertEqual(body["manager_ownership"]["state"], "awaiting_response")
++
++        detail = self._buyer_detail(body["intake_id"])
++        self.assertEqual(detail.status_code, 200, detail.content)
++        quote = detail.json()["quote"]
++        self.assertEqual(quote["manager_ownership"]["manager_name"], "API Manager")
++        self.assertEqual(quote["manager_response_by"], body["expected_response_by"])
++        self.assertEqual(quote["expected_manager_response_by"], body["expected_response_by"])
++        self.assertEqual(quote["manager_ownership"]["next_step"]["key"], "wait_for_response")
++        self.assertIsNone(quote["manager_responded_at"])
++
++    def test_unmatched_intake_and_detail_do_not_promise_a_manager_or_deadline(self):
++        UserProfile.objects.filter(user=self.manager).update(accepts_new_jobs=False)
++        submitted = self._submit(self._draft(), auto=True)
++        self.assertEqual(submitted.status_code, 201, submitted.content)
++        body = submitted.json()
++        self.assertEqual(body["manager_name"], "")
++        self.assertIsNone(body["expected_response_by"])
++        self.assertEqual(body["manager_ownership"]["state"], "unmatched")
++
++        detail = self._buyer_detail(body["intake_id"])
++        self.assertEqual(detail.status_code, 200, detail.content)
++        ownership = detail.json()["quote"]["manager_ownership"]
++        self.assertEqual(ownership["state"], "unmatched")
++        self.assertFalse(ownership["has_manager"])
++        self.assertEqual(ownership["manager_name"], "")
++        self.assertIsNone(ownership["response_by"])
++
++    def test_manager_decline_is_visible_to_buyer_with_first_response_time(self):
++        submitted = self._submit(self._draft())
++        request_id = submitted.json()["intake_id"]
++        declined = self.manager_api.post(
++            f"/api/dashboard/partner/quotes/{request_id}/decline/",
++            {"reason": "Fully booked"},
++            format="json",
++            HTTP_X_PRINTY_ACTIVE_ROLE="partner",
++        )
++        self.assertEqual(declined.status_code, 200, declined.content)
++        request = QuoteRequest.objects.get(pk=request_id)
++        self.assertIsNotNone(request.manager_responded_at)
++        self.assertEqual(request.manager_response_state, "declined")
++        self.assertEqual(request.manager_response_note, "Fully booked")
++
++        detail = self._buyer_detail(request_id)
++        self.assertEqual(detail.status_code, 200, detail.content)
++        ownership = detail.json()["quote"]["manager_ownership"]
++        self.assertEqual(ownership["state"], "declined")
++        self.assertEqual(ownership["manager_name"], "API Manager")
++        self.assertIsNone(ownership["response_by"])
++        self.assertGreater(ownership["first_response_seconds"], -1)
++
++    def test_overdue_detail_and_admin_reporting_expose_actionable_metrics(self):
++        request = QuoteRequest.objects.create(
++            created_by=self.buyer,
++            assigned_manager=self.manager,
++            customer_name="API Buyer",
++            status=QuoteStatus.SUBMITTED,
++        )
++        initialize_quote_request_manager_response(
++            request, now=timezone.now() - timedelta(minutes=31), force=True
++        )
++        detail = self._buyer_detail(request.id)
++        self.assertEqual(detail.status_code, 200, detail.content)
++        self.assertEqual(detail.json()["quote"]["manager_ownership"]["state"], "overdue")
++        self.assertTrue(
++            Notification.objects.filter(
++                user=self.admin, template_key="quote_request_overdue", object_id=request.id
++            ).exists()
++        )
++
++        reporting = self.admin_api.get("/api/admin/reporting/")
++        self.assertEqual(reporting.status_code, 200, reporting.content)
++        ownership = reporting.json()["manager_ownership"]
++        self.assertGreaterEqual(ownership["overdue_count"], 1)
++        self.assertIn(request.id, [row["id"] for row in ownership["overdue_requests"]])
++        self.assertIn("median_time_to_first_response_seconds", ownership["trial"])
++        self.assertIn("acceptance_rate", ownership["trial"])
++        self.assertIn("unmatched_count", ownership["trial"])
++
++    def test_admin_verification_uses_real_manager_classification(self):
++        from accounts.services.system_accounts import ensure_printy_manager_user
++
++        hybrid = User.objects.create_user(
++            email="ownership-hybrid@example.test",
++            password="pass12345",
++            role=User.Role.CLIENT,
++            partner_profile_enabled=True,
++            name="Hybrid Manager",
++        )
++        UserProfile.objects.create(
++            user=hybrid,
++            manager_verified=True,
++            broker_profile_active=False,
++        )
++        house, house_profile, _created = ensure_printy_manager_user(
++            email="ownership-house@example.test"
++        )
++        house_profile.manager_verified = True
++        house_profile.broker_profile_active = True
++        house_profile.save(update_fields=[
++            "manager_verified", "broker_profile_active", "updated_at"
++        ])
++
++        rejected = self.admin_api.get(
++            "/api/admin/verifications/managers/?status=rejected"
++        )
++        self.assertEqual(rejected.status_code, 200, rejected.content)
++        self.assertIn(hybrid.id, [row["user_id"] for row in rejected.json()["results"]])
++        self.assertNotIn(house.id, [row["user_id"] for row in rejected.json()["results"]])
++
++        detail = self.admin_api.get(
++            f"/api/admin/verifications/managers/{hybrid.id}/"
++        )
++        self.assertEqual(detail.status_code, 200, detail.content)
++        self.assertEqual(detail.json()["status"], "rejected")
++
++        reporting = self.admin_api.get("/api/admin/reporting/")
++        self.assertEqual(reporting.status_code, 200, reporting.content)
++        self.assertGreaterEqual(reporting.json()["managers"]["rejected"], 1)
++        self.assertNotIn(
++            house.id,
++            [row["manager_id"] for row in reporting.json()["manager_ownership"]["trial"]["managers"]],
++        )
+diff --git a/api/test_partner_quote_send_to_client.py b/api/test_partner_quote_send_to_client.py
+index 7c26030..0ba109a 100644
+--- a/api/test_partner_quote_send_to_client.py
++++ b/api/test_partner_quote_send_to_client.py
+@@ -110,6 +110,43 @@ class PartnerQuoteSendToClientTestCase(TestCase):
+         self.assertIn("quote", outbox.subject.lower())
+ 
+ 
++    def test_sending_marks_manager_response_before_a_job_assignment(self):
++        quote_request = QuoteRequest.objects.create(
++            shop=None,
++            created_by=self.partner,
++            assigned_manager=self.partner,
++            on_behalf_of=self.end_client,
++            customer_name="Send Quote Client",
++            customer_email=self.end_client.email,
++            status=QuoteStatus.SUBMITTED,
++            request_snapshot={"source": "partner_quote_builder"},
++        )
++        quote = Quote.objects.create(
++            quote_request=quote_request,
++            shop=self.shop,
++            created_by=self.partner,
++            status=QuoteOfferStatus.PENDING,
++            total=Decimal("1000.00"),
++            response_snapshot={},
++        )
++        self.client.force_authenticate(user=self.partner)
++
++        with self.captureOnCommitCallbacks(execute=True):
++            response = self.client.post(
++                f"/api/dashboard/partner/quotes/{quote_request.id}/send-to-client/",
++                {},
++                format="json",
++            )
++
++        self.assertEqual(response.status_code, 200, response.data)
++        quote_request.refresh_from_db()
++        self.assertIsNotNone(quote_request.manager_responded_at)
++        self.assertEqual(quote_request.manager_response_state, "quoted")
++        self.assertIsNone(quote_request.expected_manager_response_by)
++        self.assertFalse(quote_request.managed_jobs.exists())
++        quote.refresh_from_db()
++        self.assertEqual(quote.client_quote_status, "sent")
++
+     def test_send_with_speed_works_before_the_request_has_a_shop(self):
+         # A brokered request is assigned to a manager before production is
+         # picked. The shop lives on the prepared Quote, not on QuoteRequest.shop.
+diff --git a/api/workflow_serializers.py b/api/workflow_serializers.py
+index b3b950e..af57b12 100644
+--- a/api/workflow_serializers.py
++++ b/api/workflow_serializers.py
+@@ -194,12 +194,13 @@ def _effective_assigned_manager(quote_request):
+     (e.g. calculator / "send quote") older records may have created_by_manager
+     set but assigned_manager null; fall back to created_by_manager so the
+     buyer account and share link show the same manager name. Printy-sourced
+-    requests with no manager yet have neither link and return None.
++    requests with no manager yet have neither link and return None.  The shared
++    ownership resolver also excludes direct-shop production routing, which is
++    not a manager assignment.
+     """
+-    manager = getattr(quote_request, "assigned_manager", None)
+-    if manager is not None:
+-        return manager
+-    return getattr(quote_request, "created_by_manager", None)
++    from quotes.manager_ownership import effective_manager
++
++    return effective_manager(quote_request)
+ 
+ 
+ def _assigned_manager_payload(manager):
+@@ -2125,6 +2126,12 @@ class ClientQuoteRequestDetailSerializer(serializers.ModelSerializer):
+     code = serializers.SerializerMethodField()
+     tracking_url = serializers.SerializerMethodField()
+     assigned_manager = serializers.SerializerMethodField()
++    manager_ownership = serializers.SerializerMethodField()
++    manager_response_state = serializers.SerializerMethodField()
++    manager_response_by = serializers.SerializerMethodField()
++    expected_manager_response_by = serializers.SerializerMethodField()
++    manager_responded_at = serializers.SerializerMethodField()
++    manager_first_response_seconds = serializers.SerializerMethodField()
+     manager_selection_mode = serializers.CharField(read_only=True)
+     delivery_location = serializers.SerializerMethodField()
+     latest_response = serializers.SerializerMethodField()
+@@ -2150,6 +2157,12 @@ class ClientQuoteRequestDetailSerializer(serializers.ModelSerializer):
+             "customer_email",
+             "customer_phone",
+             "assigned_manager",
++            "manager_ownership",
++            "manager_response_state",
++            "manager_response_by",
++            "expected_manager_response_by",
++            "manager_responded_at",
++            "manager_first_response_seconds",
+             "manager_selection_mode",
+             "notes",
+             "delivery_preference",
+@@ -2189,6 +2202,33 @@ class ClientQuoteRequestDetailSerializer(serializers.ModelSerializer):
+     def get_assigned_manager(self, obj):
+         return _assigned_manager_payload(_effective_assigned_manager(obj))
+ 
++    def _manager_ownership(self, obj):
++        from quotes.manager_ownership import manager_ownership_payload
++
++        return manager_ownership_payload(obj)
++
++    def get_manager_ownership(self, obj):
++        from quotes.manager_ownership import refresh_overdue_quote_requests
++
++        refresh_overdue_quote_requests(quote_request=obj)
++        return self._manager_ownership(obj)
++
++    def get_manager_response_state(self, obj):
++        return self._manager_ownership(obj)["state"]
++
++    def get_manager_response_by(self, obj):
++        return self._manager_ownership(obj)["response_by"]
++
++    def get_expected_manager_response_by(self, obj):
++        # Compatibility alias; null means no real-manager deadline is enforced.
++        return self._manager_ownership(obj)["response_by"]
++
++    def get_manager_responded_at(self, obj):
++        return obj.manager_responded_at
++
++    def get_manager_first_response_seconds(self, obj):
++        return self._manager_ownership(obj)["first_response_seconds"]
++
+     def get_artwork(self, obj):
+         return build_request_artwork_payload(obj, self.context.get("request"))
+ 
+diff --git a/api/workflow_views.py b/api/workflow_views.py
+index f3367fc..213f9b8 100644
+--- a/api/workflow_views.py
++++ b/api/workflow_views.py
+@@ -1681,6 +1681,24 @@ class PublicFeaturedManagersView(APIView):
+         return response
+ 
+ 
++def _intake_manager_ownership(quote_request):
++    from quotes.manager_ownership import (
++        manager_display_name,
++        manager_ownership_payload,
++        refresh_overdue_quote_requests,
++    )
++
++    refresh_overdue_quote_requests(quote_request=quote_request)
++    ownership = manager_ownership_payload(quote_request)
++    manager = quote_request.assigned_manager or quote_request.created_by_manager
++    return {
++        "manager_name": manager_display_name(manager),
++        "expected_response_by": ownership["response_by"],
++        "manager_ownership": ownership,
++        "manager_response_state": ownership["state"],
++    }
++
++
+ class IntakeSubmitView(APIView):
+     permission_classes = [IsAuthenticated, IsBuyerActor]
+ 
+@@ -1748,17 +1766,11 @@ class IntakeSubmitView(APIView):
+                 .first()
+             )
+             if existing_request is not None:
+-                manager = existing_request.assigned_manager
+                 return Response(
+                     {
+                         "intake_id": existing_request.id,
+                         "intake_reference": existing_request.request_reference,
+-                        "manager_name": (
+-                            getattr(manager, "name", "")
+-                            or getattr(manager, "email", "")
+-                            or "Printy"
+-                        ),
+-                        "expected_response_by": None,
++                        **_intake_manager_ownership(existing_request),
+                         "already_submitted": True,
+                     },
+                     status=status.HTTP_200_OK,
+@@ -1799,16 +1811,10 @@ class IntakeSubmitView(APIView):
+         except ValueError as exc:
+             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+         quote_request = quote_requests[0]
+-        manager_name = (
+-            getattr(getattr(quote_request, "assigned_manager", None), "name", "")
+-            or getattr(getattr(quote_request, "assigned_manager", None), "email", "")
+-            or "Printy"
+-        )
+         return Response(
+             {
+                 "intake_id": quote_request.id,
+-                "manager_name": manager_name,
+-                "expected_response_by": None,
++                **_intake_manager_ownership(quote_request),
+             },
+             status=status.HTTP_201_CREATED,
+         )
+diff --git a/clients/services/managed_clients.py b/clients/services/managed_clients.py
+index ed4e1ae..46e4e8b 100644
+--- a/clients/services/managed_clients.py
++++ b/clients/services/managed_clients.py
+@@ -116,6 +116,9 @@ def create_request_for_client(
+             ],
+         },
+     )
++    from quotes.manager_ownership import initialize_quote_request_manager_response
++
++    initialize_quote_request_manager_response(quote_request)
+     quote_request.request_reference = f"QR-{timezone.now():%Y%m%d}-{quote_request.id:04d}"
+     quote_request.save(update_fields=["request_reference", "updated_at"])
+ 
+diff --git a/jobs/management/commands/flag_overdue_assignments.py b/jobs/management/commands/flag_overdue_assignments.py
+index d03cbc4..2958aa5 100644
+--- a/jobs/management/commands/flag_overdue_assignments.py
++++ b/jobs/management/commands/flag_overdue_assignments.py
+@@ -2,6 +2,7 @@ from django.core.management.base import BaseCommand
+ from django.utils import timezone
+ 
+ from jobs.manager_response_stats import refresh_overdue_assignments
++from quotes.models import QuoteRequest
+ 
+ 
+ class Command(BaseCommand):
+@@ -16,6 +17,8 @@ class Command(BaseCommand):
+ 
+     def handle(self, *args, **options):
+         now = timezone.now()
++        from quotes.manager_ownership import refresh_overdue_quote_requests
++
+         if options.get("dry_run"):
+             from jobs.models import JobManagerAssignment
+ 
+@@ -23,7 +26,15 @@ class Command(BaseCommand):
+                 status=JobManagerAssignment.Status.PENDING,
+                 deadline_at__lte=now,
+             ).count()
++            quote_count = QuoteRequest.objects.filter(
++                expected_manager_response_by__isnull=False,
++                expected_manager_response_by__lte=now,
++                manager_responded_at__isnull=True,
++            ).count()
+             self.stdout.write(self.style.SUCCESS(f"Would flag overdue assignments: {count}."))
++            self.stdout.write(self.style.SUCCESS(f"Would flag overdue quote requests: {quote_count}."))
+             return
+         count = refresh_overdue_assignments(now=now)
++        quote_count = refresh_overdue_quote_requests(now=now)
+         self.stdout.write(self.style.SUCCESS(f"Flagged overdue assignments: {count}."))
++        self.stdout.write(self.style.SUCCESS(f"Flagged overdue quote requests: {quote_count}."))
+diff --git a/jobs/manager_assignments.py b/jobs/manager_assignments.py
+index 8d0fc6f..6034049 100644
+--- a/jobs/manager_assignments.py
++++ b/jobs/manager_assignments.py
+@@ -811,7 +811,7 @@ def _active_assignment_for_manager(*, job=None, quote_request=None, manager):
+ 
+ 
+ def mark_manager_responded_for_quote_request(
+-    quote_request, manager, *, status: str, now: datetime | None = None
++    quote_request, manager, *, status: str, now: datetime | None = None, note: str = ""
+ ):
+     """Hook for existing manager actions (send quote / decline / accept)."""
+     from jobs.manager_response_stats import record_manager_response
+@@ -820,9 +820,19 @@ def mark_manager_responded_for_quote_request(
+     assignment = _active_assignment_for_manager(
+         quote_request=quote_request, manager=manager
+     )
+-    if assignment is None:
+-        return None
+-    return record_manager_response(assignment, status=status, now=now)
++    result = None
++    if assignment is not None:
++        result = record_manager_response(assignment, status=status, now=now)
++
++    # A quote request can have an owner before a ManagedJob/JobManagerAssignment
++    # exists.  Record that pre-job response even when there is no job assignment
++    # to update; the job result remains None in that case.
++    from quotes.manager_ownership import record_quote_request_manager_response
++
++    record_quote_request_manager_response(
++        quote_request, manager, status=status, now=now, note=note
++    )
++    return result
+ 
+ 
+ def mark_manager_responded_for_job(job, manager, *, status: str, now: datetime | None = None):
+diff --git a/notifications/rendering.py b/notifications/rendering.py
+index 0d281fd..b42b2e5 100644
+--- a/notifications/rendering.py
++++ b/notifications/rendering.py
+@@ -498,6 +498,23 @@ def _render_new_request(ctx: RenderContext) -> dict[str, Any] | None:
+     }
+ 
+ 
++def _render_overdue_request(ctx: RenderContext) -> dict[str, Any] | None:
++    reference = ctx.param("reference") or f"#{ctx.notification.object_id}"
++    manager = ctx.param("manager_name") or "The assigned manager"
++    body = [
++        segment(f"Request {reference}", bold=True),
++        segment(f" has no response from {manager} after its enforced deadline."),
++        segment(" Review the request and take the next action."),
++    ]
++    return {
++        "title": ctx.t("overdue_request.title", "Manager response overdue"),
++        "body": body,
++        "action_url": ctx.target_url,
++        "action_label": ctx.t("review_request.action", "Review request"),
++        "priority": Notification.PRIORITY_ACTION_REQUIRED,
++    }
++
++
+ def _render_question(ctx: RenderContext) -> dict[str, Any] | None:
+     text = ctx.param("body") or ctx.notification.message or "Your print partner needs a clarification."
+     return {
+@@ -822,6 +839,7 @@ TEMPLATES: dict[str, TemplateFn] = {
+     Notification.SHOP_QUOTE_REVISED: _render_quote_updated,
+     Notification.QUOTE_REQUEST_SENT: _render_quote_sent_notice,
+     Notification.QUOTE_REQUEST_SUBMITTED: _render_new_request,
++    "quote_request_overdue": _render_overdue_request,
+     Notification.SHOP_QUESTION_ASKED: _render_question,
+     Notification.BUYER_CLARIFICATION_SENT: _render_clarification,
+     Notification.SHOP_QUOTE_ACCEPTED: _render_quote_accepted,
+diff --git a/quotes/builder_service.py b/quotes/builder_service.py
+index f97c921..eccdf4a 100644
+--- a/quotes/builder_service.py
++++ b/quotes/builder_service.py
+@@ -101,6 +101,8 @@ def send_quote_request_item_to_shop(*, draft: QuoteRequest, item: QuoteItem, use
+         single_request = QuoteRequest.objects.create(
+             shop=draft.shop,
+             created_by=user,
++            assigned_manager=draft.assigned_manager,
++            created_by_manager=draft.created_by_manager,
+             on_behalf_of=draft.on_behalf_of,
+             customer_name=draft.customer_name,
+             customer_email=draft.customer_email,
+@@ -124,6 +126,9 @@ def send_quote_request_item_to_shop(*, draft: QuoteRequest, item: QuoteItem, use
+                 "source_item_id": item.id,
+             },
+         )
++        from quotes.manager_ownership import initialize_quote_request_manager_response
++
++        initialize_quote_request_manager_response(single_request)
+         single_request.request_reference = _build_reference("QR", single_request.id)
+         single_request.save(update_fields=["request_reference", "updated_at"])
+         _clone_quote_item_to_request(source_item=item, quote_request=single_request)
+diff --git a/quotes/direct_shop_submission.py b/quotes/direct_shop_submission.py
+index 8d57df1..a42913f 100644
+--- a/quotes/direct_shop_submission.py
++++ b/quotes/direct_shop_submission.py
+@@ -144,6 +144,12 @@ def _create_direct_shop_submission(*, draft: CalculatorDraft, client: User, traf
+         ),
+         request_snapshot=_quote_snapshot(draft=draft, shop_row=shop_row, details=details, client_price=client_price),
+     )
++    from quotes.manager_ownership import initialize_quote_request_manager_response
++
++    # Direct-shop intake is already closed with a shop quote/payment.  Explicitly
++    # initialize the ownership fields as closed, with no manager response window;
++    # the production owner remains only the legacy job-routing link.
++    initialize_quote_request_manager_response(quote_request)
+     quote_request.request_reference = _build_reference("QR", quote_request.id)
+     quote_request.save(update_fields=["request_reference", "updated_at"])
+ 
+diff --git a/quotes/management/commands/match_waiting_quote_requests.py b/quotes/management/commands/match_waiting_quote_requests.py
+index 224b6d6..7b966b9 100644
+--- a/quotes/management/commands/match_waiting_quote_requests.py
++++ b/quotes/management/commands/match_waiting_quote_requests.py
+@@ -122,6 +122,13 @@ class Command(BaseCommand):
+ 
+     def handle(self, *args, **options):
+         now = timezone.now()
++        # The matching timer is already scheduled in production. Refresh the
++        # pre-job response windows here too, so overdue admin alerts do not
++        # depend on somebody opening a buyer or reporting page.
++        from quotes.manager_ownership import refresh_overdue_quote_requests
++
++        if not options.get("dry_run"):
++            refresh_overdue_quote_requests(now=now)
+         grace_minutes = max(1, int(options.get("grace_minutes") or 30))
+         limit = max(1, int(options.get("limit") or 100))
+         max_attempts = max(1, int(options.get("max_attempts") or 8))
+@@ -205,6 +212,12 @@ class Command(BaseCommand):
+                     skipped += 1
+                     continue
+ 
++                from quotes.manager_ownership import (
++                    archive_quote_request_manager_response,
++                    initialize_quote_request_manager_response,
++                )
++
++                archive_quote_request_manager_response(quote_request)
+                 snapshot = _as_dict(quote_request.request_snapshot)
+                 assignment = _as_dict(snapshot.get("assignment"))
+                 attempts = int(assignment.get("manager_match_attempts") or 0) + 1
+@@ -239,6 +252,7 @@ class Command(BaseCommand):
+                         request_details["selected_manager_id"] = manager.id
+                         snapshot["request_details"] = request_details
+                     quote_request.request_snapshot = snapshot
++                    initialize_quote_request_manager_response(quote_request, now=now, force=True)
+                     quote_request.save(
+                         update_fields=["assigned_manager", "request_snapshot", "updated_at"]
+                     )
+@@ -358,6 +372,7 @@ class Command(BaseCommand):
+                     waiting += 1
+ 
+                 quote_request.request_snapshot = snapshot
++                initialize_quote_request_manager_response(quote_request, now=now, force=True)
+                 quote_request.save(
+                     update_fields=["assigned_manager", "request_snapshot", "updated_at"]
+                 )
+diff --git a/quotes/manager_ownership.py b/quotes/manager_ownership.py
+new file mode 100644
+index 0000000..a2ff46a
+--- /dev/null
++++ b/quotes/manager_ownership.py
+@@ -0,0 +1,725 @@
++"""Quote-request manager ownership, response timing and overdue escalation.
++
++A quote request can be assigned to a person before a managed job exists.  The
++``JobManagerAssignment`` table only covers jobs, so the older nullable fields on
++``QuoteRequest`` are used here for the pre-job response window.  The fields are
++kept deliberately small: assignment time, first response time, response state
++and the deadline enforced by the response-window rule.
++
++The Printy house account is a queue, not a person.  It never receives a buyer
++response-by promise or a personal manager name.
++"""
++from __future__ import annotations
++
++from datetime import datetime, timedelta
++from statistics import median
++from typing import Any, Iterable
++
++from django.conf import settings
++from django.db.models import Q
++from django.utils import timezone
++
++from accounts.services.manager_eligibility import is_assignable_manager, is_real_manager
++from quotes.choices import QuoteStatus
++from quotes.models import QuoteRequest, QuoteVersion, QuoteVersionOutcome
++
++PENDING = "pending"
++UNMATCHED = "unmatched"
++AWAITING_RESPONSE = "awaiting_response"
++OVERDUE = "overdue"
++ACCEPTED = "accepted"
++DECLINED = "declined"
++QUOTED = "quoted"
++RESPONDED = "responded"
++CLOSED = "closed"
++
++RESPONSE_STATES = {ACCEPTED, DECLINED, QUOTED, RESPONDED}
++FINAL_RESPONSE_STATES = RESPONSE_STATES | {DECLINED}
++CLOSED_REQUEST_STATUSES = {
++    QuoteStatus.CANCELLED,
++    QuoteStatus.REJECTED,
++    QuoteStatus.CLOSED,
++    QuoteStatus.EXPIRED,
++}
++
++
++def response_window_minutes() -> int:
++    """The one response-window rule used by quote requests and job assignments."""
++    return max(1, int(getattr(settings, "MANAGER_RESPONSE_WINDOW_MINUTES", 30)))
++
++
++def _is_direct_shop_submission(quote_request: QuoteRequest) -> bool:
++    snapshot = getattr(quote_request, "request_snapshot", None)
++    if not isinstance(snapshot, dict):
++        return False
++    return bool(
++        snapshot.get("direct_shop_intake")
++        or snapshot.get("source") == "direct_shop_submission"
++    )
++
++
++def effective_manager(quote_request: QuoteRequest):
++    """Return the recorded manager, excluding direct-shop production routing.
++
++    Direct-shop intake keeps ``shop.owner`` in ``assigned_manager`` for legacy
++    job/broker routing.  That owner is a production contact, not a manager
++    response assignment; the already-created shop quote and payment own that
++    workflow.  Keeping the database link does not turn it into a buyer promise.
++    """
++    if _is_direct_shop_submission(quote_request):
++        return None
++    return getattr(quote_request, "assigned_manager", None) or getattr(
++        quote_request, "created_by_manager", None
++    )
++
++
++def manager_display_name(manager) -> str:
++    if not is_real_manager(manager):
++        return ""
++    profile = getattr(manager, "profile", None)
++    public_name = str(getattr(profile, "public_display_name", "") or "").strip()
++    if public_name:
++        return public_name
++    return str(getattr(manager, "name", "") or getattr(manager, "email", "") or "").strip()
++
++
++def _iso(value: datetime | None) -> str | None:
++    return value.isoformat() if value is not None else None
++
++
++def _as_dict(value) -> dict:
++    return value if isinstance(value, dict) else {}
++
++
++def _is_closed_request(quote_request: QuoteRequest) -> bool:
++    return quote_request.status in CLOSED_REQUEST_STATUSES
++
++
++def manager_response_state(quote_request: QuoteRequest, *, now: datetime | None = None) -> str:
++    """Resolve stored state plus the deadline, without writing to the row."""
++    now = now or timezone.now()
++    stored = str(getattr(quote_request, "manager_response_state", "") or PENDING)
++    snapshot = _as_dict(getattr(quote_request, "request_snapshot", None))
++
++    # A legacy decline may have been recorded in the snapshot before this
++    # service existed.  Do not turn that into an overdue request.
++    if stored not in FINAL_RESPONSE_STATES and snapshot.get("manager_declined"):
++        stored = DECLINED
++    if stored in FINAL_RESPONSE_STATES or stored == CLOSED:
++        return stored
++    if getattr(quote_request, "manager_responded_at", None) is not None:
++        return stored if stored in RESPONSE_STATES else RESPONDED
++    # A closed request is not an unmatched queue item.  This also covers
++    # legacy closed rows which predate explicit response initialization.
++    if _is_closed_request(quote_request):
++        return CLOSED
++    if not is_real_manager(effective_manager(quote_request)):
++        return PENDING if quote_request.status == QuoteStatus.DRAFT else UNMATCHED
++    # Assignment of a manager to an unsubmitted draft is preparation, not a
++    # request waiting for the buyer's response.  Only submitted requests start
++    # the enforced response window.
++    if quote_request.status == QuoteStatus.DRAFT:
++        return PENDING
++    deadline = getattr(quote_request, "expected_manager_response_by", None)
++    if deadline is not None and deadline <= now:
++        return OVERDUE
++    if stored in {AWAITING_RESPONSE, OVERDUE, PENDING, UNMATCHED}:
++        return AWAITING_RESPONSE
++    return AWAITING_RESPONSE
++
++
++def first_response_seconds(quote_request: QuoteRequest) -> int | None:
++    responded_at = getattr(quote_request, "manager_responded_at", None)
++    assigned_at = (
++        getattr(quote_request, "sent_to_manager_at", None)
++        or getattr(quote_request, "created_at", None)
++    )
++    if responded_at is None or assigned_at is None:
++        return None
++    return max(0, int((responded_at - assigned_at).total_seconds()))
++
++
++def _save_response_fields(quote_request: QuoteRequest, fields: list[str]) -> None:
++    if "updated_at" not in fields:
++        fields.append("updated_at")
++    quote_request.save(update_fields=fields)
++
++
++def initialize_quote_request_manager_response(
++    quote_request: QuoteRequest, *, now: datetime | None = None, force: bool = False
++) -> QuoteRequest:
++    """Initialize the response window for a newly submitted request.
++
++    Existing legacy rows are not given a retroactive deadline: a response-by
++    time is shown only when this function (or a managed-job assignment) actually
++    created one.  ``force`` is used when the waiting queue assigns a new person.
++    """
++    now = now or timezone.now()
++    manager = effective_manager(quote_request)
++    real_manager = is_real_manager(manager)
++    # A recorded person remains visible for historical ownership, but only a
++    # currently assignable manager can receive a new enforced response window.
++    assignable_manager = is_assignable_manager(manager) if real_manager else False
++    is_draft = quote_request.status == QuoteStatus.DRAFT
++    is_closed = _is_closed_request(quote_request)
++    fields = [
++        "expected_manager_response_by",
++        "manager_responded_at",
++        "manager_response_note",
++        "manager_response_state",
++        "sent_to_manager_at",
++    ]
++
++    if not real_manager:
++        state = (
++            PENDING
++            if is_draft
++            else CLOSED
++            if is_closed
++            else UNMATCHED
++        )
++        if force or quote_request.manager_response_state in {
++            PENDING,
++            UNMATCHED,
++            AWAITING_RESPONSE,
++            OVERDUE,
++            CLOSED,
++        }:
++            quote_request.expected_manager_response_by = None
++            quote_request.manager_responded_at = None
++            quote_request.manager_response_note = ""
++            quote_request.sent_to_manager_at = None
++            quote_request.manager_response_state = state
++    else:
++        if force or getattr(quote_request, "sent_to_manager_at", None) is None:
++            assigned_at = now if force else (quote_request.created_at or now)
++            quote_request.sent_to_manager_at = assigned_at
++            quote_request.expected_manager_response_by = (
++                assigned_at + timedelta(minutes=response_window_minutes())
++                if assignable_manager and not is_draft and not is_closed
++                else None
++            )
++            quote_request.manager_responded_at = None
++            quote_request.manager_response_note = ""
++            quote_request.manager_response_state = (
++                PENDING
++                if is_draft
++                else CLOSED
++                if is_closed
++                else AWAITING_RESPONSE
++            )
++        elif quote_request.manager_response_state in {PENDING, UNMATCHED}:
++            # Keep a legacy row's missing deadline missing.  A closed request
++            # never acquires a new response promise during initialization.
++            quote_request.manager_response_state = (
++                PENDING if is_draft else CLOSED if is_closed else AWAITING_RESPONSE
++            )
++            if is_closed:
++                quote_request.expected_manager_response_by = None
++
++    _save_response_fields(quote_request, fields)
++    return quote_request
++
++
++def archive_quote_request_manager_response(quote_request: QuoteRequest) -> None:
++    """Preserve a completed assignment before a queue reassigns the request.
++
++    The snapshot is internal metadata, not a buyer-facing response history.  It
++    lets per-manager trial metrics survive a decline/reassignment without a
++    second database table or a migration.
++    """
++    manager = effective_manager(quote_request)
++    if not is_real_manager(manager):
++        return
++    assigned_at = getattr(quote_request, "sent_to_manager_at", None) or getattr(
++        quote_request, "created_at", None
++    )
++    if assigned_at is None:
++        return
++    snapshot = _as_dict(getattr(quote_request, "request_snapshot", None))
++    history = list(snapshot.get("manager_response_history") or [])
++    assigned_iso = _iso(assigned_at) or ""
++    if any(
++        str(row.get("manager_id")) == str(manager.pk)
++        and str(row.get("assigned_at") or "") == assigned_iso
++        for row in history
++        if isinstance(row, dict)
++    ):
++        return
++    history.append(
++        {
++            "manager_id": manager.pk,
++            "manager_name": manager_display_name(manager),
++            "assigned_at": assigned_iso,
++            "responded_at": _iso(getattr(quote_request, "manager_responded_at", None)),
++            "response_state": manager_response_state(quote_request),
++            "expected_manager_response_by": _iso(
++                getattr(quote_request, "expected_manager_response_by", None)
++            ),
++        }
++    )
++    snapshot["manager_response_history"] = history[-100:]
++    quote_request.request_snapshot = snapshot
++    _save_response_fields(quote_request, ["request_snapshot"])
++
++
++def record_quote_request_manager_response(
++    quote_request: QuoteRequest,
++    manager,
++    *,
++    status: str,
++    note: str = "",
++    now: datetime | None = None,
++) -> QuoteRequest | None:
++    """Record the first response once, for the person currently responsible.
++
++    Later quote revisions do not move the first-response timestamp.  A caller
++    who is not the effective manager cannot write this ownership state.
++    """
++    now = now or timezone.now()
++    current = effective_manager(quote_request)
++    if not is_real_manager(current) or not is_real_manager(manager) or current.pk != manager.pk:
++        return None
++    aliases = {
++        "accept": ACCEPTED,
++        "accepted": ACCEPTED,
++        "decline": DECLINED,
++        "declined": DECLINED,
++        "quote": QUOTED,
++        "quoted": QUOTED,
++        "respond": RESPONDED,
++        "responded": RESPONDED,
++    }
++    state = aliases.get(str(status).strip().lower(), str(status).strip().lower())
++    if state not in RESPONSE_STATES:
++        raise ValueError(f"Unsupported manager response state: {status}")
++
++    fields = ["manager_response_state", "manager_response_note", "updated_at"]
++    if getattr(quote_request, "manager_responded_at", None) is None:
++        quote_request.manager_responded_at = now
++        fields.append("manager_responded_at")
++    if getattr(quote_request, "sent_to_manager_at", None) is None:
++        # The created timestamp is the only honest available assignment time for
++        # a legacy row.  Do not invent a deadline or a fresh assignment time.
++        quote_request.sent_to_manager_at = quote_request.created_at or now
++        fields.append("sent_to_manager_at")
++    # A decline is final for this assignment.  A quote revision may move an
++    # accepted/quoted state forward, but never rewrites a decline.
++    if not (
++        quote_request.manager_response_state == DECLINED and state != DECLINED
++    ):
++        quote_request.manager_response_state = state
++    if note:
++        quote_request.manager_response_note = str(note)[:255]
++        if "manager_response_note" not in fields:
++            fields.append("manager_response_note")
++    _save_response_fields(quote_request, fields)
++    return quote_request
++
++
++def _admin_recipients():
++    from accounts.models import User
++
++    return User.objects.filter(is_active=True).filter(
++        Q(is_superuser=True)
++        | Q(is_staff=True)
++        | Q(role__in=[User.Role.ADMIN, User.Role.SUPER_ADMIN, User.Role.STAFF])
++    ).distinct()
++
++
++def notify_admin_overdue_quote_request(quote_request: QuoteRequest) -> int:
++    """Create one deduplicated in-app/email alert per overdue assignment."""
++    from notifications.models import Notification
++    from notifications.services import notify
++
++    manager = effective_manager(quote_request)
++    deadline = getattr(quote_request, "expected_manager_response_by", None)
++    if not is_real_manager(manager) or deadline is None:
++        return 0
++    reference = quote_request.request_reference or f"QR-{quote_request.pk}"
++    name = manager_display_name(manager)
++    message = (
++        f"{reference} has no manager response after the enforced deadline "
++        f"({_iso(deadline)}). Assigned manager: {name}."
++    )
++    key = (
++        f"quote-request-overdue:{quote_request.pk}:{manager.pk}:"
++        f"{deadline.isoformat()}"
++    )[:200]
++    created = 0
++    for admin in _admin_recipients():
++        notification = notify(
++            recipient=admin,
++            notification_type=Notification.QUOTE_REQUEST_SUBMITTED,
++            template_key="quote_request_overdue",
++            message=message,
++            object_type="quote_request",
++            object_id=quote_request.pk,
++            quote_request=quote_request,
++            role=Notification.ROLE_ADMIN,
++            priority=Notification.PRIORITY_ACTION_REQUIRED,
++            params={
++                "request_id": quote_request.pk,
++                "reference": reference,
++                "manager_name": name,
++                "response_by": _iso(deadline),
++            },
++            idempotency_key=key,
++            send_email_notification=True,
++            email_subject=f"Overdue manager response: {reference}",
++            email_message=message,
++        )
++        created += int(bool(getattr(notification, "_created", False)))
++    return created
++
++
++def refresh_overdue_quote_requests(
++    *, quote_request: QuoteRequest | None = None, now: datetime | None = None, notify_admins: bool = True
++) -> int:
++    """Lazily mark enforced quote-request deadlines as overdue and alert admins."""
++    now = now or timezone.now()
++    queryset = QuoteRequest.objects.filter(
++        expected_manager_response_by__isnull=False,
++        expected_manager_response_by__lte=now,
++        manager_responded_at__isnull=True,
++    ).exclude(status__in=CLOSED_REQUEST_STATUSES).exclude(status=QuoteStatus.DRAFT)
++    if quote_request is not None:
++        queryset = queryset.filter(pk=quote_request.pk)
++    count = 0
++    for row in queryset.select_related("assigned_manager", "created_by_manager").order_by("id"):
++        if quote_request is not None and row.pk == quote_request.pk:
++            # Keep the caller's instance in sync as well as the database row.
++            row = quote_request
++        if not is_real_manager(effective_manager(row)):
++            continue
++        if row.manager_response_state in FINAL_RESPONSE_STATES | {OVERDUE}:
++            continue
++        row.manager_response_state = OVERDUE
++        _save_response_fields(row, ["manager_response_state"])
++        count += 1
++        if notify_admins:
++            notify_admin_overdue_quote_request(row)
++    return count
++
++
++def _next_step(state: str, name: str, quote_request: QuoteRequest) -> dict[str, str]:
++    if state == UNMATCHED:
++        snapshot = _as_dict(getattr(quote_request, "request_snapshot", None))
++        assignment = _as_dict(snapshot.get("assignment"))
++        queued = bool(
++            assignment.get("needs_manager_match")
++            or snapshot.get("is_printy_fallback")
++            or getattr(quote_request, "assigned_manager", None) is not None
++        )
++        return {
++            "key": "find_manager",
++            "label": "No manager is available yet",
++            "description": (
++                "Printy is looking for a verified manager. Your request is saved; you do not need to resubmit."
++                if queued
++                else "No manager is assigned right now. Your request is saved; Printy support can help with the next step."
++            ),
++        }
++    if state == PENDING and name:
++        return {
++            "key": "prepare_quote",
++            "label": f"Prepare the quote with {name}",
++            "description": "The manager is assigned; no response deadline starts until the request is submitted.",
++        }
++    if state == AWAITING_RESPONSE:
++        return {
++            "key": "wait_for_response",
++            "label": f"{name} is reviewing your request" if name else "Your request is waiting for a response",
++            "description": "You will see the price or the manager's response here when it arrives.",
++        }
++    if state == OVERDUE:
++        return {
++            "key": "overdue",
++            "label": f"{name} has not responded yet" if name else "The manager response is overdue",
++            "description": "The enforced response deadline has passed. Printy operations has been alerted; your request is still saved.",
++        }
++    if state == DECLINED:
++        return {
++            "key": "start_new_request",
++            "label": f"{name} declined this request" if name else "This manager declined the request",
++            "description": "No price will be prepared by this manager. Start a new request to choose another manager.",
++        }
++    if state in {ACCEPTED, QUOTED, RESPONDED}:
++        return {
++            "key": "review_response",
++            "label": f"{name} responded" if name else "The manager responded",
++            "description": "Review the response and choose the next step.",
++        }
++    if state == CLOSED:
++        return {"key": "closed", "label": "This request is closed", "description": "No further manager action is needed."}
++    return {
++        "key": "awaiting_assignment",
++        "label": "Request received",
++        "description": "Waiting for a manager to be assigned.",
++    }
++
++
++def manager_ownership_payload(quote_request: QuoteRequest, *, now: datetime | None = None) -> dict[str, Any]:
++    """Buyer-safe ownership and next-step projection; never exposes internal notes."""
++    now = now or timezone.now()
++    manager = effective_manager(quote_request)
++    real_manager = is_real_manager(manager)
++    name = manager_display_name(manager) if real_manager else ""
++    state = manager_response_state(quote_request, now=now)
++    responded = getattr(quote_request, "manager_responded_at", None) is not None
++    deadline = getattr(quote_request, "expected_manager_response_by", None)
++    response_by = (
++        deadline
++        if real_manager and not responded and state in {AWAITING_RESPONSE, OVERDUE}
++        else None
++    )
++    return {
++        "state": state,
++        "has_manager": real_manager,
++        "manager_name": name,
++        "response_by": _iso(response_by),
++        "response_by_enforced": bool(response_by),
++        "is_overdue": state == OVERDUE,
++        "first_response_seconds": first_response_seconds(quote_request),
++        "next_step": _next_step(state, name, quote_request),
++    }
++
++
++def _history_rows(quote_request: QuoteRequest) -> list[dict[str, Any]]:
++    snapshot = _as_dict(getattr(quote_request, "request_snapshot", None))
++    return [row for row in (snapshot.get("manager_response_history") or []) if isinstance(row, dict)]
++
++
++def _parse_datetime(value) -> datetime | None:
++    if isinstance(value, datetime):
++        parsed = value
++    elif value:
++        from django.utils.dateparse import parse_datetime
++
++        parsed = parse_datetime(str(value))
++    else:
++        parsed = None
++    if parsed is not None and timezone.is_naive(parsed):
++        parsed = timezone.make_aware(parsed, timezone.get_current_timezone())
++    return parsed
++
++
++def _metric_record(
++    *, quote_request: QuoteRequest | None, manager_id: int, manager_name: str,
++    assigned_at: datetime | None, responded_at: datetime | None,
++    state: str, deadline: datetime | None, now: datetime,
++) -> dict[str, Any]:
++    seconds = None
++    if responded_at is not None and assigned_at is not None:
++        seconds = max(0, int((responded_at - assigned_at).total_seconds()))
++    return {
++        "quote_request_id": getattr(quote_request, "pk", None),
++        "manager_id": manager_id,
++        "manager_name": manager_name,
++        "assigned_at": assigned_at,
++        "responded_at": responded_at,
++        "state": state,
++        "deadline": deadline,
++        "response_seconds": seconds,
++        "accepted": state in {ACCEPTED, QUOTED},
++        "declined": state == DECLINED,
++        "overdue": state == OVERDUE or bool(
++            state in {AWAITING_RESPONSE, PENDING}
++            and deadline is not None
++            and deadline <= now
++        ),
++    }
++
++
++def _records_for_requests(quote_requests: Iterable[QuoteRequest], now: datetime) -> list[dict[str, Any]]:
++    records: list[dict[str, Any]] = []
++    for quote_request in quote_requests:
++        manager = effective_manager(quote_request)
++        if is_real_manager(manager):
++            records.append(
++                _metric_record(
++                    quote_request=quote_request,
++                    manager_id=manager.pk,
++                    manager_name=manager_display_name(manager),
++                    assigned_at=getattr(quote_request, "sent_to_manager_at", None) or quote_request.created_at,
++                    responded_at=getattr(quote_request, "manager_responded_at", None),
++                    state=manager_response_state(quote_request, now=now),
++                    deadline=getattr(quote_request, "expected_manager_response_by", None),
++                    now=now,
++                )
++            )
++        for row in _history_rows(quote_request):
++            manager_id = row.get("manager_id")
++            if manager_id is None:
++                continue
++            records.append(
++                _metric_record(
++                    quote_request=quote_request,
++                    manager_id=int(manager_id),
++                    manager_name=str(row.get("manager_name") or ""),
++                    assigned_at=_parse_datetime(row.get("assigned_at")),
++                    responded_at=_parse_datetime(row.get("responded_at")),
++                    state=str(row.get("response_state") or RESPONDED),
++                    deadline=_parse_datetime(row.get("expected_manager_response_by")),
++                    now=now,
++                )
++            )
++    return records
++
++
++def _rate(numerator: int, denominator: int) -> float | None:
++    return round(numerator / denominator, 4) if denominator else None
++
++
++def _median(values: list[int]) -> int | None:
++    if not values:
++        return None
++    value = median(values)
++    return int(value) if float(value).is_integer() else round(float(value), 2)
++
++
++def _buyer_quote_acceptance(rows: list[QuoteRequest]) -> dict[str, Any]:
++    """Buyer decision rate over decided quote versions, not manager choices."""
++    request_ids = [row.pk for row in rows if row.pk is not None]
++    outcomes = list(
++        QuoteVersion.objects.filter(
++            quote_request_id__in=request_ids,
++            outcome__in=[
++                QuoteVersionOutcome.ACCEPTED,
++                QuoteVersionOutcome.LOST,
++                QuoteVersionOutcome.EXPIRED,
++            ],
++        ).values_list("outcome", flat=True)
++    ) if request_ids else []
++    accepted = sum(outcome == QuoteVersionOutcome.ACCEPTED for outcome in outcomes)
++    decided = len(outcomes)
++    return {
++        "accepted": accepted,
++        "decided": decided,
++        "rate": _rate(accepted, decided),
++        "definition": "accepted / decided quote versions (open and superseded excluded)",
++    }
++
++
++def manager_trial_metrics(
++    quote_requests: Iterable[QuoteRequest], *, managers: Iterable[Any] | None = None, now: datetime | None = None
++) -> dict[str, Any]:
++    """Aggregate pre-job manager trial measures with explicit sample sizes.
++
++    ``acceptance_rate`` is accepted-or-quoted assignments divided by resolved
++    assignments (accepted/quoted, declined, or overdue).  Pending assignments
++    remain visible in ``pending_count`` and are not silently treated as yes/no.
++    ``acceptance_rate_all_assignments`` is also supplied for a trial dashboard
++    that wants the stricter all-assigned denominator.
++    """
++    now = now or timezone.now()
++    rows = list(quote_requests)
++    records = _records_for_requests(rows, now)
++    response_times = [row["response_seconds"] for row in records if row["response_seconds"] is not None]
++    responded = [row for row in records if row["responded_at"] is not None or row["state"] in RESPONSE_STATES]
++    accepted = [row for row in records if row["accepted"]]
++    declined = [row for row in records if row["declined"]]
++    overdue = [row for row in records if row["overdue"]]
++    resolved = [row for row in records if row["accepted"] or row["declined"] or row["overdue"]]
++    pending = [row for row in records if row["state"] in {PENDING, AWAITING_RESPONSE} and not row["overdue"]]
++    unmatched_rows = [
++        row for row in rows
++        if manager_response_state(row, now=now) == UNMATCHED
++    ]
++
++    by_manager: dict[int, dict[str, Any]] = {}
++    if managers is not None:
++        for manager in managers:
++            if not is_real_manager(manager):
++                continue
++            by_manager[int(manager.pk)] = {
++                "manager_id": int(manager.pk),
++                "manager_name": manager_display_name(manager),
++            }
++    for row in records:
++        by_manager.setdefault(
++            int(row["manager_id"]),
++            {"manager_id": int(row["manager_id"]), "manager_name": row["manager_name"]},
++        )
++    manager_rows = []
++    for manager_id, base in by_manager.items():
++        own = [row for row in records if int(row["manager_id"]) == manager_id]
++        own_responded = [row for row in own if row["responded_at"] is not None or row["state"] in RESPONSE_STATES]
++        own_accepted = [row for row in own if row["accepted"]]
++        own_declined = [row for row in own if row["declined"]]
++        own_overdue = [row for row in own if row["overdue"]]
++        own_resolved = [row for row in own if row["accepted"] or row["declined"] or row["overdue"]]
++        own_times = [row["response_seconds"] for row in own if row["response_seconds"] is not None]
++        manager_rows.append(
++            {
++                **base,
++                "assigned_count": len(own),
++                "responded_count": len(own_responded),
++                "accepted_count": len(own_accepted),
++                "declined_count": len(own_declined),
++                "overdue_count": len(own_overdue),
++                "pending_count": len([row for row in own if row["state"] in {PENDING, AWAITING_RESPONSE} and not row["overdue"]]),
++                "median_time_to_first_response_seconds": _median(own_times),
++                "acceptance_rate": _rate(len(own_accepted), len(own_resolved)),
++                "response_rate": _rate(len(own_responded), len(own)),
++            }
++        )
++    manager_rows.sort(key=lambda row: (row["manager_name"].lower(), row["manager_id"]))
++
++    return {
++        "request_count": len(rows),
++        "assignment_count": len(records),
++        "matched_request_count": len([row for row in rows if is_real_manager(effective_manager(row))]),
++        "unmatched_count": len(unmatched_rows),
++        "unmatched_requests": [
++            {
++                "id": row.pk,
++                "reference": row.request_reference or f"QR-{row.pk}",
++                "customer_name": row.customer_name or "",
++                "created_at": _iso(row.created_at),
++            }
++            for row in unmatched_rows
++        ],
++        "responded_count": len(responded),
++        "accepted_count": len(accepted),
++        "declined_count": len(declined),
++        "overdue_count": len(overdue),
++        "pending_count": len(pending),
++        "resolved_count": len(resolved),
++        "response_count": len(response_times),
++        "median_time_to_first_response_seconds": _median(response_times),
++        "average_time_to_first_response_seconds": (
++            round(sum(response_times) / len(response_times), 2) if response_times else None
++        ),
++        "acceptance_rate": _rate(len(accepted), len(resolved)),
++        "acceptance_rate_all_assignments": _rate(len(accepted), len(records)),
++        "buyer_quote_acceptance": _buyer_quote_acceptance(rows),
++        "response_rate": _rate(len(responded), len(records)),
++        "managers": manager_rows,
++    }
++
++
++__all__ = [
++    "ACCEPTED",
++    "AWAITING_RESPONSE",
++    "CLOSED",
++    "DECLINED",
++    "OVERDUE",
++    "PENDING",
++    "QUOTED",
++    "RESPONDED",
++    "UNMATCHED",
++    "archive_quote_request_manager_response",
++    "effective_manager",
++    "first_response_seconds",
++    "initialize_quote_request_manager_response",
++    "is_real_manager",
++    "manager_display_name",
++    "manager_ownership_payload",
++    "manager_response_state",
++    "manager_trial_metrics",
++    "notify_admin_overdue_quote_request",
++    "record_quote_request_manager_response",
++    "refresh_overdue_quote_requests",
++    "response_window_minutes",
++]
+diff --git a/quotes/partner_services.py b/quotes/partner_services.py
+index 2712a4a..6dbc491 100644
+--- a/quotes/partner_services.py
++++ b/quotes/partner_services.py
+@@ -433,6 +433,9 @@ def create_partner_quote(
+             client_user=client_user,
+         ),
+     )
++    from quotes.manager_ownership import initialize_quote_request_manager_response
++
++    initialize_quote_request_manager_response(quote_request)
+     quote_request.request_reference = _build_reference("QR", quote_request.id)
+     quote_request.save(update_fields=["request_reference", "updated_at"])
+ 
+@@ -613,6 +616,7 @@ def respond_to_assigned_quote_request(
+         quote_request,
+         partner_user,
+         status=JobManagerAssignment.Status.QUOTED,
++        note=note,
+     )
+     return {
+         "quote_request": quote_request,
+diff --git a/quotes/services_workflow.py b/quotes/services_workflow.py
+index 7a73965..dc189ae 100644
+--- a/quotes/services_workflow.py
++++ b/quotes/services_workflow.py
+@@ -5,6 +5,7 @@ import secrets
+ 
+ from django.conf import settings
+ from accounts.models import User
++from accounts.services.manager_eligibility import is_assignable_manager
+ from accounts.services.manager_recommendation import auto_assign_manager
+ from accounts.services.roles import is_broker, user_can_manage_clients, user_can_source_jobs
+ from accounts.services.system_accounts import ensure_printy_manager_user, get_printy_manager_user, is_system_account
+@@ -158,11 +159,11 @@ def resolve_assigned_manager(candidate):
+     ):
+         raise ValueError("Selected manager is not eligible to manage client requests.")
+ 
+-    if not is_system_account(manager):
+-        from api.permissions import is_verified_active_manager
+-
+-        if not is_verified_active_manager(manager):
+-            raise ValueError("Selected manager is not verified yet.")
++    if not is_system_account(manager) and not is_assignable_manager(manager):
++        # System accounts are an explicit Printy queue fallback, not a person.
++        # Every non-queue assignment uses the same real-manager + active +
++        # verified predicate as the rest of the ownership workflow.
++        raise ValueError("Selected manager is not verified yet.")
+ 
+     return manager
+ 
+@@ -814,6 +815,9 @@ def send_calculator_draft_to_shops(*, draft: CalculatorDraft, shops: list[Shop],
+                     assigned_manager=assigned_manager,
+                 ),
+             )
++            from quotes.manager_ownership import initialize_quote_request_manager_response
++
++            initialize_quote_request_manager_response(quote_request)
+             quote_request.request_reference = _build_reference("QR", quote_request.id)
+             quote_request.save(update_fields=["request_reference", "updated_at"])
+             _build_manager_intake_quote_item(
+@@ -908,6 +912,9 @@ def send_calculator_draft_to_shops(*, draft: CalculatorDraft, shops: list[Shop],
+                     merged_request_details=merged_request_details,
+                 ),
+             )
++            from quotes.manager_ownership import initialize_quote_request_manager_response
++
++            initialize_quote_request_manager_response(quote_request)
+             quote_request.request_reference = _build_reference("QR", quote_request.id)
+             quote_request.save(update_fields=["request_reference", "updated_at"])
+             _build_quote_item(
+@@ -1116,6 +1123,18 @@ def create_quote_response(*, quote_request: QuoteRequest, shop, user, status: st
+     response.save(update_fields=["quote_reference", "updated_at"])
+     quote_request.status = _request_status_for_response_status(status)
+     quote_request.save(update_fields=["status", "updated_at"])
++    if status != QuoteOfferStatus.PENDING:
++        from quotes.manager_ownership import record_quote_request_manager_response
++
++        record_quote_request_manager_response(
++            quote_request,
++            user,
++            status=(
++                "declined"
++                if status in {QuoteOfferStatus.REJECTED, QuoteOfferStatus.DECLINED}
++                else "quoted"
++            ),
++        )
+     _supersede_prior_sent_quotes(quote_request=quote_request, response=response)
+ 
+     if status != QuoteOfferStatus.PENDING:
+@@ -1231,6 +1250,17 @@ def update_quote_response(
+     quote_request.status = _request_status_for_response_status(status)
+     quote_request.save(update_fields=["status", "updated_at"])
+     if status != QuoteOfferStatus.PENDING:
++        from quotes.manager_ownership import record_quote_request_manager_response
++
++        record_quote_request_manager_response(
++            quote_request,
++            getattr(response, "created_by", None),
++            status=(
++                "declined"
++                if status in {QuoteOfferStatus.REJECTED, QuoteOfferStatus.DECLINED}
++                else "quoted"
++            ),
++        )
+         from quotes.snapshots import record_quote_version
+ 
+         record_quote_version(
+diff --git a/quotes/test_manager_ownership.py b/quotes/test_manager_ownership.py
+new file mode 100644
+index 0000000..85f3fd3
+--- /dev/null
++++ b/quotes/test_manager_ownership.py
+@@ -0,0 +1,364 @@
++from datetime import timedelta
++
++from django.test import TestCase, override_settings
++from django.utils import timezone
++
++from accounts.models import User, UserProfile
++from accounts.services.manager_eligibility import is_verified_active_manager
++from accounts.services.system_accounts import ensure_printy_manager_user
++from notifications.models import Notification
++from quotes.choices import QuoteStatus
++from quotes.builder_service import send_quote_request_item_to_shop
++from quotes.manager_ownership import (
++    AWAITING_RESPONSE,
++    DECLINED,
++    OVERDUE,
++    PENDING,
++    UNMATCHED,
++    initialize_quote_request_manager_response,
++    is_real_manager,
++    manager_display_name,
++    manager_ownership_payload,
++    manager_response_state,
++    manager_trial_metrics,
++    record_quote_request_manager_response,
++    refresh_overdue_quote_requests,
++)
++from quotes.models import QuoteItem, QuoteRequest, QuoteVersion, QuoteVersionOutcome
++from quotes.services_workflow import resolve_assigned_manager
++from shops.models import Shop
++
++
++@override_settings(MANAGER_RESPONSE_WINDOW_MINUTES=30)
++class QuoteRequestManagerOwnershipTests(TestCase):
++    def setUp(self):
++        self.buyer = User.objects.create_user(
++            email="ownership-buyer@example.test",
++            password="pass12345",
++            role=User.Role.CLIENT,
++            name="Ownership Buyer",
++        )
++        self.manager = User.objects.create_user(
++            email="ownership-manager@example.test",
++            password="pass12345",
++            role=User.Role.PARTNER,
++            partner_profile_enabled=True,
++            name="Amina Manager",
++        )
++        UserProfile.objects.update_or_create(
++            user=self.manager,
++            defaults={
++                "manager_verified": True,
++                "broker_profile_active": True,
++                "accepts_new_jobs": True,
++            },
++        )
++        self.admin = User.objects.create_user(
++            email="ownership-admin@example.test",
++            password="pass12345",
++            role=User.Role.SUPER_ADMIN,
++            is_staff=True,
++            is_superuser=True,
++        )
++
++    def _request(self, manager="default", *, status=QuoteStatus.SUBMITTED):
++        if manager == "default":
++            manager = self.manager
++        return QuoteRequest.objects.create(
++            created_by=self.buyer,
++            assigned_manager=manager,
++            customer_name="Ownership Buyer",
++            customer_email=self.buyer.email,
++            status=status,
++        )
++
++    def test_verified_manager_has_name_and_enforced_response_window(self):
++        now = timezone.now()
++        request = self._request()
++        initialize_quote_request_manager_response(request, now=now, force=True)
++
++        payload = manager_ownership_payload(request, now=now)
++        self.assertEqual(payload["state"], AWAITING_RESPONSE)
++        self.assertTrue(payload["has_manager"])
++        self.assertEqual(payload["manager_name"], "Amina Manager")
++        self.assertEqual(
++            payload["response_by"],
++            (now + timedelta(minutes=30)).isoformat(),
++        )
++        self.assertTrue(payload["response_by_enforced"])
++        self.assertEqual(payload["next_step"]["key"], "wait_for_response")
++
++    def test_no_manager_and_printy_queue_are_honest_unmatched_states(self):
++        now = timezone.now()
++        unassigned = self._request(manager=None)
++        initialize_quote_request_manager_response(unassigned, now=now)
++        unassigned_payload = manager_ownership_payload(unassigned, now=now)
++        self.assertEqual(unassigned_payload["state"], UNMATCHED)
++        self.assertFalse(unassigned_payload["has_manager"])
++        self.assertEqual(unassigned_payload["manager_name"], "")
++        self.assertIsNone(unassigned_payload["response_by"])
++
++        fallback, _profile, _created = ensure_printy_manager_user(
++            email="ownership-fallback@example.test"
++        )
++        queued = self._request(manager=fallback)
++        initialize_quote_request_manager_response(queued, now=now)
++        queued_payload = manager_ownership_payload(queued, now=now)
++        self.assertEqual(queued_payload["state"], UNMATCHED)
++        self.assertEqual(queued_payload["manager_name"], "")
++        self.assertIsNone(queued_payload["response_by"])
++        self.assertEqual(queued_payload["next_step"]["key"], "find_manager")
++
++    def test_draft_with_recorded_manager_is_pending_not_awaiting_response(self):
++        request = self._request(status=QuoteStatus.DRAFT)
++        initialize_quote_request_manager_response(request, force=True)
++
++        payload = manager_ownership_payload(request)
++        self.assertEqual(payload["state"], PENDING)
++        self.assertTrue(payload["has_manager"])
++        self.assertIsNone(payload["response_by"])
++        self.assertEqual(payload["next_step"]["key"], "prepare_quote")
++
++    def test_draft_legacy_deadline_is_not_overdue(self):
++        now = timezone.now()
++        request = self._request(status=QuoteStatus.DRAFT)
++        request.expected_manager_response_by = now - timedelta(minutes=1)
++        request.manager_response_state = AWAITING_RESPONSE
++        request.save(update_fields=[
++            "expected_manager_response_by", "manager_response_state", "updated_at"
++        ])
++
++        self.assertEqual(
++            refresh_overdue_quote_requests(now=now, notify_admins=False), 0
++        )
++        self.assertEqual(manager_response_state(request, now=now), PENDING)
++
++    def test_decline_records_first_response_without_a_future_deadline(self):
++        now = timezone.now()
++        request = self._request()
++        initialize_quote_request_manager_response(request, now=now, force=True)
++
++        record_quote_request_manager_response(
++            request,
++            self.manager,
++            status="declined",
++            note="Fully booked",
++            now=now + timedelta(minutes=5),
++        )
++        payload = manager_ownership_payload(request, now=now + timedelta(minutes=5))
++        self.assertEqual(payload["state"], DECLINED)
++        self.assertEqual(payload["manager_name"], "Amina Manager")
++        self.assertEqual(payload["first_response_seconds"], 300)
++        self.assertIsNone(payload["response_by"])
++        self.assertEqual(payload["next_step"]["key"], "start_new_request")
++        self.assertNotIn("manager_response_note", payload)
++        request.refresh_from_db()
++        self.assertEqual(request.manager_response_note, "Fully booked")
++
++    def test_overdue_request_is_flagged_and_admin_alert_is_idempotent(self):
++        now = timezone.now()
++        request = self._request()
++        initialize_quote_request_manager_response(
++            request, now=now - timedelta(minutes=31), force=True
++        )
++
++        self.assertEqual(refresh_overdue_quote_requests(now=now), 1)
++        request.refresh_from_db()
++        self.assertEqual(request.manager_response_state, OVERDUE)
++        payload = manager_ownership_payload(request, now=now)
++        self.assertEqual(payload["state"], OVERDUE)
++        self.assertTrue(payload["is_overdue"])
++        self.assertIsNotNone(payload["response_by"])
++        self.assertEqual(payload["next_step"]["key"], "overdue")
++        alerts = Notification.objects.filter(
++            user=self.admin, template_key="quote_request_overdue"
++        )
++        self.assertEqual(alerts.count(), 1)
++        self.assertEqual(alerts.get().priority, Notification.PRIORITY_ACTION_REQUIRED)
++
++        self.assertEqual(refresh_overdue_quote_requests(now=now), 0)
++        self.assertEqual(
++            Notification.objects.filter(
++                user=self.admin, template_key="quote_request_overdue"
++            ).count(),
++            1,
++        )
++
++    def test_single_item_submission_preserves_the_source_manager(self):
++        shop_owner = User.objects.create_user(
++            email="ownership-shop@example.test",
++            password="pass12345",
++            role=User.Role.PRODUCTION,
++            name="Ownership Shop",
++        )
++        shop = Shop.objects.create(
++            owner=shop_owner,
++            name="Ownership Shop",
++            slug="ownership-shop",
++            is_active=True,
++        )
++        draft = QuoteRequest.objects.create(
++            shop=shop,
++            created_by=self.buyer,
++            assigned_manager=self.manager,
++            created_by_manager=self.manager,
++            customer_name="Ownership Buyer",
++            customer_email=self.buyer.email,
++            status=QuoteStatus.DRAFT,
++        )
++        item = QuoteItem.objects.create(
++            quote_request=draft,
++            title="Business cards",
++            quantity=100,
++        )
++
++        created = send_quote_request_item_to_shop(
++            draft=draft,
++            item=item,
++            user=self.buyer,
++        )
++
++        self.assertEqual(created.assigned_manager_id, self.manager.id)
++        self.assertEqual(created.created_by_manager_id, self.manager.id)
++        self.assertIsNotNone(created.expected_manager_response_by)
++        self.assertEqual(
++            manager_ownership_payload(created)["manager_name"],
++            "Amina Manager",
++        )
++
++    def test_pre_job_response_hook_records_without_a_job_assignment(self):
++        from jobs.manager_assignments import mark_manager_responded_for_quote_request
++
++        now = timezone.now()
++        request = self._request()
++        initialize_quote_request_manager_response(
++            request,
++            now=now - timedelta(minutes=10),
++            force=True,
++        )
++
++        result = mark_manager_responded_for_quote_request(
++            request,
++            self.manager,
++            status="quoted",
++            now=now - timedelta(minutes=5),
++        )
++
++        self.assertIsNone(result)
++        request.refresh_from_db()
++        self.assertEqual(request.manager_response_state, "quoted")
++        self.assertEqual(
++            request.manager_responded_at,
++            now - timedelta(minutes=5),
++        )
++        self.assertEqual(
++            manager_ownership_payload(request)["first_response_seconds"],
++            300,
++        )
++
++    def test_real_manager_and_assignment_eligibility_share_the_same_account_rules(self):
++        self.assertTrue(is_real_manager(self.manager))
++        self.assertEqual(resolve_assigned_manager(self.manager.id), self.manager)
++
++        profile = self.manager.profile
++        profile.manager_verified = False
++        profile.save(update_fields=["manager_verified", "updated_at"])
++        self.assertTrue(
++            is_real_manager(self.manager),
++            "an existing recorded manager remains identifiable for history",
++        )
++        with self.assertRaises(ValueError):
++            resolve_assigned_manager(self.manager.id)
++
++        self.manager.is_active = False
++        self.manager.save(update_fields=["is_active", "updated_at"])
++        self.assertTrue(is_real_manager(self.manager))
++        with self.assertRaises(ValueError):
++            resolve_assigned_manager(self.manager.id)
++
++        fallback, _profile, _created = ensure_printy_manager_user(
++            email="ownership-queue@example.test"
++        )
++        self.assertFalse(is_real_manager(fallback))
++        self.assertFalse(is_verified_active_manager(fallback))
++        self.assertEqual(resolve_assigned_manager(fallback.id), fallback)
++
++    def test_unverified_recorded_manager_gets_no_new_enforced_deadline(self):
++        profile = self.manager.profile
++        profile.manager_verified = False
++        profile.save(update_fields=["manager_verified", "updated_at"])
++        request = self._request()
++
++        initialize_quote_request_manager_response(request, force=True)
++
++        self.assertIsNone(request.expected_manager_response_by)
++        payload = manager_ownership_payload(request)
++        self.assertTrue(payload["has_manager"])
++        self.assertEqual(payload["manager_name"], "Amina Manager")
++        self.assertIsNone(payload["response_by"])
++
++    def test_ownership_uses_the_public_manager_display_name(self):
++        profile = self.manager.profile
++        profile.public_display_name = "Amina Public"
++        profile.save(update_fields=["public_display_name", "updated_at"])
++
++        self.assertEqual(manager_display_name(self.manager), "Amina Public")
++
++    def test_trial_metrics_include_response_time_acceptance_and_unmatched(self):
++        now = timezone.now()
++        accepted = self._request()
++        initialize_quote_request_manager_response(
++            accepted, now=now - timedelta(minutes=10), force=True
++        )
++        record_quote_request_manager_response(
++            accepted, self.manager, status="accepted", now=now - timedelta(minutes=5)
++        )
++        declined = self._request()
++        initialize_quote_request_manager_response(
++            declined, now=now - timedelta(minutes=20), force=True
++        )
++        record_quote_request_manager_response(
++            declined, self.manager, status="declined", now=now - timedelta(minutes=10)
++        )
++        overdue = self._request()
++        initialize_quote_request_manager_response(
++            overdue, now=now - timedelta(minutes=40), force=True
++        )
++        pending = self._request()
++        initialize_quote_request_manager_response(pending, now=now, force=True)
++        unmatched = self._request(manager=None)
++        initialize_quote_request_manager_response(unmatched, now=now)
++        rejected = self._request(manager=None, status=QuoteStatus.REJECTED)
++        refresh_overdue_quote_requests(now=now)
++        QuoteVersion.objects.create(
++            quote_request=accepted, version_number=1, outcome=QuoteVersionOutcome.ACCEPTED
++        )
++        QuoteVersion.objects.create(
++            quote_request=declined, version_number=1, outcome=QuoteVersionOutcome.LOST
++        )
++        QuoteVersion.objects.create(
++            quote_request=pending, version_number=1, outcome=QuoteVersionOutcome.OPEN
++        )
++
++        metrics = manager_trial_metrics(
++            QuoteRequest.objects.filter(
++                pk__in=[accepted.pk, declined.pk, overdue.pk, pending.pk, unmatched.pk, rejected.pk]
++            ),
++            managers=[self.manager],
++            now=now,
++        )
++        self.assertEqual(metrics["assignment_count"], 4)
++        self.assertEqual(metrics["unmatched_count"], 1)
++        self.assertEqual(metrics["responded_count"], 2)
++        self.assertEqual(metrics["accepted_count"], 1)
++        self.assertEqual(metrics["declined_count"], 1)
++        self.assertEqual(metrics["overdue_count"], 1)
++        self.assertEqual(metrics["pending_count"], 1)
++        self.assertEqual(metrics["median_time_to_first_response_seconds"], 450)
++        self.assertEqual(metrics["acceptance_rate"], round(1 / 3, 4))
++        self.assertEqual(metrics["response_rate"], 0.5)
++        self.assertEqual(metrics["managers"][0]["manager_name"], "Amina Manager")
++        self.assertEqual(metrics["managers"][0]["assigned_count"], 4)
++        self.assertEqual(metrics["buyer_quote_acceptance"]["accepted"], 1)
++        self.assertEqual(metrics["buyer_quote_acceptance"]["decided"], 2)
++        self.assertEqual(metrics["buyer_quote_acceptance"]["rate"], 0.5)

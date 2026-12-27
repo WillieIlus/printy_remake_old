@@ -1,0 +1,736 @@
+diff --git a/accounts/auth_cookies.py b/accounts/auth_cookies.py
+index 69a0a23..8249e51 100644
+--- a/accounts/auth_cookies.py
++++ b/accounts/auth_cookies.py
+@@ -298,26 +298,13 @@ def _recently_blacklisted(raw: str, window_seconds: int) -> bool:
+         if _has_rotation_marker(jti):
+             return True
+ 
+-        # Fallback for cache-miss / cross-process cache: allow only when it looks
+-        # like a single-token rotation (exactly one token blacklisted for this
+-        # user in the window AND a successor created around the same moment).
+-        # Bulk revocation (e.g. account security / password reset) blacklists
+-        # multiple tokens and must NOT be reusable.
+-        window_start = blacklisted.blacklisted_at - timedelta(seconds=5)
+-        window_end = blacklisted.blacklisted_at + timedelta(seconds=5)
+-        recent_blacklist_count = BlacklistedToken.objects.filter(
+-            token__user_id=outstanding.user_id,
+-            blacklisted_at__gte=window_start,
+-            blacklisted_at__lte=window_end,
+-        ).count()
+-        if recent_blacklist_count != 1:
+-            return False
+-        has_successor = OutstandingToken.objects.filter(
+-            user_id=outstanding.user_id,
+-            created_at__gte=window_start,
+-            created_at__lte=window_end,
+-        ).exclude(pk=outstanding.pk).exists()
+-        return has_successor
++        # A cache miss is not evidence that this was a rotation.  In
++        # particular, an explicit logout can blacklist one token while another
++        # tab creates a successor at the same time; the old heuristic fallback
++        # could incorrectly reissue a token after that logout.  Production uses
++        # the shared Redis marker for the short race window.  If it is absent,
++        # fail closed rather than weakening logout/revocation.
++        return False
+     except Exception:
+         return False
+ 
+diff --git a/accounts/test_p08_auth_cookies.py b/accounts/test_p08_auth_cookies.py
+index 96ef1e9..6cb1ca4 100644
+--- a/accounts/test_p08_auth_cookies.py
++++ b/accounts/test_p08_auth_cookies.py
+@@ -1,4 +1,7 @@
++from unittest import mock
++
+ from django.contrib.auth import get_user_model
++from django.core.cache import cache
+ from django.test import TestCase, override_settings
+ from rest_framework.test import APIClient
+ 
+@@ -106,6 +109,41 @@ class P08AuthCookieTests(TestCase):
+         self.assertEqual(me_a.status_code, 200, me_a.content)
+         self.assertEqual(me_b.status_code, 200, me_b.content)
+ 
++    def test_rotation_grace_marker_uses_the_shared_cache(self):
++        from accounts.auth_cookies import (
++            _has_rotation_marker,
++            _mark_rotation_blacklist,
++            _rotation_marker_key,
++        )
++
++        cache.clear()
++        self.addCleanup(cache.clear)
++        with mock.patch("django.core.cache.cache.set", wraps=cache.set) as cache_set:
++            _mark_rotation_blacklist("rotation-test-jti", 30)
++
++        cache_set.assert_called_once_with(_rotation_marker_key("rotation-test-jti"), "1", timeout=30)
++        self.assertTrue(_has_rotation_marker("rotation-test-jti"))
++        cache.clear()
++        self.assertFalse(_has_rotation_marker("rotation-test-jti"))
++
++    def test_unmarked_blacklist_cannot_use_rotation_grace(self):
++        from accounts.auth_cookies import (
++            _mark_rotation_blacklist,
++            _recently_blacklisted,
++        )
++
++        old = RefreshToken.for_user(self.user)
++        old.blacklist()
++        # A nearby successor makes the old heuristic look like a rotation, but
++        # there is no rotation marker: this must remain a revoked token.
++        RefreshToken.for_user(self.user)
++        cache.clear()
++        self.addCleanup(cache.clear)
++        self.assertFalse(_recently_blacklisted(str(old), 30))
++
++        _mark_rotation_blacklist(str(old["jti"]), 30)
++        self.assertTrue(_recently_blacklisted(str(old), 30))
++
+     def test_logout_clears_cookies_and_blocks_refresh(self):
+         login = self.client.post(
+             "/api/auth/login/",
+diff --git a/api/chat_views.py b/api/chat_views.py
+index 5fa59e6..d61b933 100644
+--- a/api/chat_views.py
++++ b/api/chat_views.py
+@@ -12,7 +12,7 @@ from rest_framework.permissions import IsAuthenticated
+ from rest_framework.response import Response
+ from rest_framework.views import APIView
+ 
+-from accounts.presence import is_online, last_seen
++from accounts.presence import is_online, last_seen, touch
+ from accounts.services.client_visibility import client_first_name, manager_can_see_client_identity
+ from common.media import absolute_media_url
+ from jobs.messaging import AUDIENCE_CLIENT, AUDIENCE_PRINTER, manager_for_job, printer_for_job
+@@ -49,6 +49,10 @@ class MeContactsView(APIView):
+ 
+     def get(self, request):
+         user = request.user
++        # The messages screen also polls this endpoint.  Count that poll as
++        # presence too, so a chat remains online even when the changes-feed
++        # poll is throttled or temporarily unavailable.
++        touch(user)
+         people = {}
+ 
+         jobs = (
+diff --git a/api/test_chat_contacts.py b/api/test_chat_contacts.py
+index eb2bb55..12819b5 100644
+--- a/api/test_chat_contacts.py
++++ b/api/test_chat_contacts.py
+@@ -9,7 +9,7 @@ from django.utils import timezone
+ from rest_framework.test import APIClient
+ 
+ from accounts.models import User, UserProfile
+-from accounts.presence import ONLINE_SECONDS, _key
++from accounts.presence import ONLINE_SECONDS, _key, is_online, last_seen
+ from api.workflow_serializers import QuoteResponseReadSerializer
+ from jobs.choices import ManagedJobStatus
+ from jobs.models import JobEvent, ManagedJob
+@@ -92,6 +92,12 @@ class ChatContactsTests(TestCase):
+         self.assertFalse(contact["online"])
+         self.assertIsNotNone(contact["last_seen_at"])
+ 
++    def test_contacts_poll_also_marks_the_viewer_online(self):
++        response = self.api(self.manager).get("/api/me/contacts/")
++        self.assertEqual(response.status_code, 200, response.content)
++        seen = last_seen([self.manager.pk])
++        self.assertTrue(is_online(seen.get(self.manager.pk)))
++
+     def test_manager_sees_first_name_and_no_photo_until_the_client_pays(self):
+         contact = self.contacts(self.manager)[f"quote:{self.quote_request.id}"]
+         self.assertEqual(contact["name"], "Wanjiku")
+diff --git a/api/test_public_manager_cache.py b/api/test_public_manager_cache.py
+new file mode 100644
+index 0000000..cc5edce
+--- /dev/null
++++ b/api/test_public_manager_cache.py
+@@ -0,0 +1,53 @@
++"""Public recommendation responses use a short, anonymous-only cache."""
++
++from unittest import mock
++
++from django.core.cache import cache
++from django.test import TestCase, override_settings
++from rest_framework.test import APIClient
++
++from accounts.models import User
++
++
++PAYLOAD = {"product_type": "business_card", "quantity": 100}
++
++
++@override_settings(PRINTY_RECOMMENDED_MANAGERS_CACHE_SECONDS=20)
++class PublicRecommendedManagerCacheTests(TestCase):
++    def setUp(self):
++        cache.clear()
++        self.addCleanup(cache.clear)
++
++    def _post(self, client):
++        response = client.post("/api/public/recommended-managers/", PAYLOAD, format="json")
++        self.assertEqual(response.status_code, 200, response.content)
++        return response
++
++    @mock.patch("api.manager_views.recommend_managers", return_value={"tiers": {}})
++    def test_anonymous_cache_is_twenty_seconds_and_public(self, recommend):
++        with mock.patch("api.manager_views.cache.set", wraps=cache.set) as cache_set:
++            first = self._post(APIClient())
++            second = self._post(APIClient())
++
++        self.assertEqual(recommend.call_count, 1)
++        self.assertEqual(first["Cache-Control"], "public, max-age=20")
++        self.assertEqual(second["Cache-Control"], "public, max-age=20")
++        self.assertEqual(first.json(), second.json())
++        self.assertTrue(
++            any(call.kwargs.get("timeout") == 20 for call in cache_set.call_args_list),
++            cache_set.call_args_list,
++        )
++
++    @mock.patch("api.manager_views.recommend_managers", return_value={"tiers": {}})
++    def test_authenticated_responses_bypass_the_public_cache(self, recommend):
++        user = User.objects.create_user(email="cache-buyer@test.com", password="pass12345")
++        authenticated = APIClient()
++        authenticated.force_authenticate(user)
++
++        self._post(APIClient())  # populate the anonymous entry
++        first = self._post(authenticated)
++        second = self._post(authenticated)
++
++        self.assertEqual(recommend.call_count, 3)
++        self.assertEqual(first["Cache-Control"], "no-store")
++        self.assertEqual(second["Cache-Control"], "no-store")
+diff --git a/common/daraja_tokens.py b/common/daraja_tokens.py
+new file mode 100644
+index 0000000..22bd49a
+--- /dev/null
++++ b/common/daraja_tokens.py
+@@ -0,0 +1,24 @@
++"""Credential-safe cache keys shared by the two Daraja clients.
++
++``payments.services`` and the legacy ``mpesa_payments.services`` module both
++call Daraja.  They must use the same OAuth cache entry, otherwise a token
++fetched by one payment flow is fetched again by the other.  Only the public
++consumer key and environment URL participate in the key; the consumer secret
++and bearer token are never put in a cache key or log message.
++"""
++
++from __future__ import annotations
++
++import hashlib
++
++# Daraja normally returns expires_in=3599.  Refresh one minute early so a
++# request cannot race the upstream token's expiry.
++TOKEN_EXPIRY_MARGIN_SECONDS = 60
++
++
++def token_cache_key(base_url: str, consumer_key: str) -> str:
++    """Return the shared cache key for one Daraja environment/credential pair."""
++
++    identity = f"{str(base_url or '').rstrip('/')}|{str(consumer_key or '')}"
++    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
++    return f"payments:daraja:oauth:{digest}"
+diff --git a/common/test_shared_throttling.py b/common/test_shared_throttling.py
+new file mode 100644
+index 0000000..00617d0
+--- /dev/null
++++ b/common/test_shared_throttling.py
+@@ -0,0 +1,95 @@
++"""Regression tests for counters shared by independent gunicorn workers.
++
++The normal suite uses LocMemCache for speed.  These tests exercise the same
++DRF throttle implementations with independent instances and a common cache;
++``config/test_redis_cache.py`` repeats the HTTP-level check on real Redis.
++"""
++
++from __future__ import annotations
++
++from types import SimpleNamespace
++from unittest import mock
++
++from django.conf import settings
++from django.contrib.auth.models import AnonymousUser
++from django.core.cache import cache
++from django.test import RequestFactory, SimpleTestCase, override_settings
++from rest_framework.request import Request
++
++from accounts.throttling import AuthScopedRateThrottle
++from api.throttling import GuestQuoteRequestThrottle
++from clients.throttling import ClientOtpRequestThrottle, ClientOtpVerifyThrottle
++from common.throttling import TrustedAnonRateThrottle, TrustedScopedRateThrottle
++
++
++def _rates(**overrides):
++    rates = dict(settings.REST_FRAMEWORK["DEFAULT_THROTTLE_RATES"])
++    rates.update(overrides)
++    return {**settings.REST_FRAMEWORK, "DEFAULT_THROTTLE_RATES": rates}
++
++
++class SharedThrottleTests(SimpleTestCase):
++    def setUp(self):
++        cache.clear()
++        self.addCleanup(cache.clear)
++        self.factory = RequestFactory()
++
++    def _request(self):
++        request = Request(self.factory.get("/", REMOTE_ADDR="198.51.100.44"))
++        request.user = AnonymousUser()
++        return request
++
++    def _assert_two_requests_then_shared_limit(self, throttle_cls, *, scope, rate):
++        cache.clear()
++        request = self._request()
++        view = SimpleNamespace(throttle_scope=scope, kwargs={})
++        with override_settings(REST_FRAMEWORK=_rates(**{scope: rate})):
++            first_worker = throttle_cls()
++            second_worker = throttle_cls()
++            self.assertTrue(first_worker.allow_request(request, view))
++            self.assertTrue(first_worker.allow_request(request, view))
++            self.assertFalse(second_worker.allow_request(request, view))
++
++    def test_login_and_otp_counters_are_shared(self):
++        for throttle_cls, scope in (
++            (AuthScopedRateThrottle, "auth_login"),
++            (ClientOtpRequestThrottle, "client_otp_request"),
++            (ClientOtpVerifyThrottle, "client_otp_verify"),
++        ):
++            with self.subTest(scope=scope):
++                self._assert_two_requests_then_shared_limit(
++                    throttle_cls, scope=scope, rate="2/min"
++                )
++
++    def test_calculator_and_public_counters_are_shared(self):
++        # The canonical calculator/public views use the default anonymous and
++        # scoped throttles; the client calculator uses this explicit throttle.
++        self._assert_two_requests_then_shared_limit(
++            TrustedAnonRateThrottle, scope="anon", rate="2/min"
++        )
++        self._assert_two_requests_then_shared_limit(
++            TrustedScopedRateThrottle,
++            scope="recommended_managers",
++            rate="2/min",
++        )
++        with mock.patch.object(GuestQuoteRequestThrottle, "rate", "2/min"):
++            self._assert_two_requests_then_shared_limit(
++                GuestQuoteRequestThrottle,
++                scope="guest_quote_request",
++                rate="2/min",
++            )
++
++    def test_every_project_throttle_uses_the_default_cache_proxy(self):
++        # config/settings.py makes this proxy Redis outside DEBUG.  Keeping the
++        # reference on the mixin prevents a worker-local cache from being
++        # introduced by a future base-class change.
++        for throttle_cls in (
++            AuthScopedRateThrottle,
++            ClientOtpRequestThrottle,
++            ClientOtpVerifyThrottle,
++            GuestQuoteRequestThrottle,
++            TrustedAnonRateThrottle,
++            TrustedScopedRateThrottle,
++        ):
++            with self.subTest(throttle=throttle_cls.__name__):
++                self.assertIs(throttle_cls.cache, TrustedAnonRateThrottle.cache)
+diff --git a/common/throttling.py b/common/throttling.py
+index 5fec7d6..0cfb799 100644
+--- a/common/throttling.py
++++ b/common/throttling.py
+@@ -13,10 +13,17 @@ worker its own counters and multiply each limit by the worker count.
+ """
+ from __future__ import annotations
+ 
++from django.core.cache import cache as default_cache
+ from rest_framework.throttling import AnonRateThrottle, ScopedRateThrottle, UserRateThrottle
+ 
+ 
+ class TrustedIdentMixin:
++    # Bind every project throttle to Django's default-cache proxy explicitly.
++    # In production config/settings.py binds that proxy to Redis; keeping this
++    # on the mixin prevents a future DRF/base-class change from silently moving
++    # a counter back to a worker-local cache.
++    cache = default_cache
++
+     def get_rate(self):
+         # DRF freezes DEFAULT_THROTTLE_RATES into SimpleRateThrottle.THROTTLE_RATES
+         # at import. Read the live setting instead (REST_FRAMEWORK stays the
+diff --git a/config/test_redis_cache.py b/config/test_redis_cache.py
+index add0498..fcd2a6e 100644
+--- a/config/test_redis_cache.py
++++ b/config/test_redis_cache.py
+@@ -7,7 +7,7 @@ import os
+ from unittest import skipUnless
+ 
+ from django.conf import settings
+-from django.core.cache import cache
++from django.core.cache import cache, caches
+ from django.test import TestCase, override_settings
+ from rest_framework.test import APIClient
+ 
+@@ -59,3 +59,34 @@ class RedisCacheTests(TestCase):
+             ]
+         self.assertNotIn(429, answers[:2])
+         self.assertEqual(answers[2], 429)
++
++    def test_independent_cache_connections_share_values_and_presence(self):
++        # A separate CacheHandler connection is the closest local equivalent of
++        # another gunicorn worker; it must see the same Redis keys.
++        worker_cache = caches.create_connection("default")
++        presence.touch(self.user)
++        self.assertIsNotNone(worker_cache.get(presence._key(self.user.pk)))
++        worker_cache.set("worker-value", "shared", 60)
++        self.assertEqual(cache.get("worker-value"), "shared")
++
++        # The same shared cache also carries the rotation grace marker and the
++        # atomic STK-query cooldown lock used by other workers.
++        from accounts.auth_cookies import _mark_rotation_blacklist, _rotation_marker_key
++
++        _mark_rotation_blacklist("redis-rotation-jti", 30)
++        self.assertEqual(worker_cache.get(_rotation_marker_key("redis-rotation-jti")), "1")
++        self.assertTrue(cache.add("mpesa-stk-query:redis-test", "1", timeout=60))
++        self.assertFalse(worker_cache.add("mpesa-stk-query:redis-test", "1", timeout=60))
++
++    def test_sign_in_limit_is_shared_by_independent_clients(self):
++        clients = [APIClient(), APIClient(), APIClient()]
++        rates = {**settings.REST_FRAMEWORK["DEFAULT_THROTTLE_RATES"], "auth_login": "2/min"}
++        with override_settings(REST_FRAMEWORK={**settings.REST_FRAMEWORK, "DEFAULT_THROTTLE_RATES": rates}):
++            answers = [
++                client.post(
++                    "/api/auth/login/", {"email": "redis@example.test", "password": "wrong"}, format="json"
++                ).status_code
++                for client in clients
++            ]
++        self.assertNotIn(429, answers[:2])
++        self.assertEqual(answers[2], 429)
+diff --git a/mpesa_payments/migrations/0003_mpesaaccesstoken_cache_key.py b/mpesa_payments/migrations/0003_mpesaaccesstoken_cache_key.py
+new file mode 100644
+index 0000000..04ba0e6
+--- /dev/null
++++ b/mpesa_payments/migrations/0003_mpesaaccesstoken_cache_key.py
+@@ -0,0 +1,15 @@
++from django.db import migrations, models
++
++
++class Migration(migrations.Migration):
++    dependencies = [
++        ("mpesa_payments", "0002_checkout_request_id_nullable"),
++    ]
++
++    operations = [
++        migrations.AddField(
++            model_name="mpesaaccesstoken",
++            name="cache_key",
++            field=models.CharField(blank=True, default="", db_index=True, max_length=100),
++        ),
++    ]
+diff --git a/mpesa_payments/models.py b/mpesa_payments/models.py
+index 9fde106..1d752fa 100644
+--- a/mpesa_payments/models.py
++++ b/mpesa_payments/models.py
+@@ -295,6 +295,10 @@ class MpesaAccessToken(models.Model):
+     """
+ 
+     access_token = models.TextField()
++    # Scope the restart fallback to the same environment/credential pair as
++    # the Redis entry.  Old rows have an empty key and are deliberately not
++    # reused after a configuration change.
++    cache_key = models.CharField(max_length=100, blank=True, default="", db_index=True)
+     expires_at = models.DateTimeField(db_index=True)
+     created_at = models.DateTimeField(auto_now_add=True)
+ 
+diff --git a/mpesa_payments/services.py b/mpesa_payments/services.py
+index 350efaa..29924e9 100644
+--- a/mpesa_payments/services.py
++++ b/mpesa_payments/services.py
+@@ -18,6 +18,7 @@ from django.core.exceptions import ValidationError
+ from django.db import transaction
+ from django.utils import timezone
+ 
++from common.daraja_tokens import TOKEN_EXPIRY_MARGIN_SECONDS, token_cache_key
+ from common.money import money, require_whole_kes, whole_kes
+ from .models import MpesaAccessToken, MpesaCallbackLog, MpesaPayment, MpesaPaymentStatus
+ from .signals import mpesa_payment_confirmed, mpesa_payment_failed
+@@ -213,18 +214,66 @@ def _request_timeout() -> int:
+         return 30
+ 
+ 
++def _token_cache_key() -> str:
++    """The same environment/credential-scoped key used by payments.services."""
++
++    return token_cache_key(mpesa_base_url(), _setting("MPESA_CONSUMER_KEY"))
++
++
++def _cache_token(cache_key: str, token: str, ttl: int) -> None:
++    """Best-effort cache write; the database row remains a restart fallback."""
++
++    if ttl <= 0:
++        return
++    from django.core.cache import cache
++
++    try:
++        cache.set(cache_key, token, timeout=ttl)
++    except Exception as exc:  # cache outages must not create another STK failure
++        logger.warning("Could not cache Daraja OAuth token (%s)", type(exc).__name__)
++
++
+ def get_access_token(force_refresh: bool = False) -> str:
+-    """Return a valid Daraja bearer token, caching until ~60s before expiry."""
++    """Return a Daraja bearer token reused until shortly before expiry.
++
++    Redis (the default Django cache in production) is the shared, approximately
++    one-hour cache used by every gunicorn worker.  The existing database row is
++    retained as a restart fallback for installations whose cache has just been
++    cleared.  Both payment clients use :func:`common.daraja_tokens.token_cache_key`.
++    """
++
+     validate_production_config()
++    from django.core.cache import cache
+ 
++    cache_key = _token_cache_key()
+     if not force_refresh:
+-        cached = (
+-            MpesaAccessToken.objects.filter(expires_at__gt=timezone.now() + timezone.timedelta(seconds=60))
++        try:
++            cached = cache.get(cache_key)
++        except Exception as exc:
++            cached = None
++            logger.warning("Could not read Daraja OAuth cache (%s)", type(exc).__name__)
++        if cached:
++            return cached
++
++        # Preserve the old persistent fallback, but populate the shared cache
++        # when it is used so subsequent workers do not need the database row.
++        cached_row = (
++            MpesaAccessToken.objects.filter(
++                cache_key=cache_key,
++                expires_at__gt=timezone.now()
++                + timezone.timedelta(seconds=TOKEN_EXPIRY_MARGIN_SECONDS)
++            )
+             .order_by("-expires_at")
+             .first()
+         )
+-        if cached:
+-            return cached.access_token
++        if cached_row:
++            remaining = (cached_row.expires_at - timezone.now()).total_seconds()
++            _cache_token(
++                cache_key,
++                cached_row.access_token,
++                max(0, int(remaining) - TOKEN_EXPIRY_MARGIN_SECONDS),
++            )
++            return cached_row.access_token
+ 
+     key = _setting("MPESA_CONSUMER_KEY")
+     secret = _setting("MPESA_CONSUMER_SECRET")
+@@ -239,14 +288,20 @@ def get_access_token(force_refresh: bool = False) -> str:
+ 
+     data = response.json()
+     token = data.get("access_token")
+-    seconds = int(data.get("expires_in", "3599"))
+     if not token:
+         raise MpesaError("M-Pesa did not return an access token.")
++    try:
++        seconds = int(str(data.get("expires_in") or "3599").strip())
++    except (TypeError, ValueError):
++        seconds = 3599
+ 
++    expires_at = timezone.now() + timezone.timedelta(seconds=seconds)
+     MpesaAccessToken.objects.create(
+         access_token=token,
+-        expires_at=timezone.now() + timezone.timedelta(seconds=seconds),
++        cache_key=cache_key,
++        expires_at=expires_at,
+     )
++    _cache_token(cache_key, token, seconds - TOKEN_EXPIRY_MARGIN_SECONDS)
+     return token
+ 
+ 
+diff --git a/mpesa_payments/test_oauth_cache.py b/mpesa_payments/test_oauth_cache.py
+new file mode 100644
+index 0000000..7d35bd9
+--- /dev/null
++++ b/mpesa_payments/test_oauth_cache.py
+@@ -0,0 +1,108 @@
++"""Shared OAuth-token behavior for both Daraja payment clients."""
++
++from __future__ import annotations
++
++from unittest import mock
++
++from django.core.cache import cache
++from django.test import TestCase, override_settings
++
++from .models import MpesaAccessToken
++from .services import _token_cache_key, get_access_token
++
++
++CACHE_SETTINGS = {
++    "MPESA_ENV": "sandbox",
++    "MPESA_BASE_URL": "https://sandbox.safaricom.co.ke",
++    "MPESA_CONSUMER_KEY": "cache-test-key",
++    "MPESA_CONSUMER_SECRET": "cache-test-secret",
++    "MPESA_SHORTCODE_TYPE": "paybill",
++    "MPESA_SHORTCODE": "174379",
++    "MPESA_PASSKEY": "cache-test-passkey",
++    "MPESA_CALLBACK_URL": "https://example.test/api/payments/mpesa/callback/",
++}
++
++
++def _response(token: str = "tok-1", expires_in: str = "3599"):
++    response = mock.Mock(status_code=200)
++    response.json.return_value = {"access_token": token, "expires_in": expires_in}
++    return response
++
++
++@override_settings(**CACHE_SETTINGS)
++class DarajaOAuthCacheTests(TestCase):
++    def setUp(self):
++        cache.clear()
++        MpesaAccessToken.objects.all().delete()
++        self.addCleanup(cache.clear)
++
++    @mock.patch("mpesa_payments.services.requests.get")
++    def test_legacy_stk_client_reuses_the_shared_token(self, get):
++        get.return_value = _response()
++
++        self.assertEqual(get_access_token(), "tok-1")
++        self.assertEqual(get_access_token(), "tok-1")
++
++        self.assertEqual(get.call_count, 1)
++        self.assertEqual(cache.get(_token_cache_key()), "tok-1")
++        self.assertEqual(MpesaAccessToken.objects.count(), 1)
++
++    def test_both_stk_clients_share_one_cache_entry(self):
++        # Both modules import the same requests package, so patch the fetch
++        # method on the canonical client rather than patching requests twice.
++        with mock.patch("mpesa_payments.services.requests.get") as legacy_get, mock.patch(
++            "payments.services.MpesaDarajaClient._fetch_access_token",
++            side_effect=AssertionError("canonical client fetched a second token"),
++        ) as canonical_fetch:
++            legacy_get.return_value = _response("shared-token")
++
++            self.assertEqual(get_access_token(), "shared-token")
++            from payments.services import MpesaDarajaClient
++
++            self.assertEqual(MpesaDarajaClient().get_access_token(), "shared-token")
++            self.assertEqual(get_access_token(), "shared-token")
++
++            legacy_get.assert_called_once()
++            canonical_fetch.assert_not_called()
++
++    @mock.patch("mpesa_payments.services.requests.get")
++    def test_cache_lifetime_leaves_the_expiry_margin(self, get):
++        get.return_value = _response(expires_in="3599")
++
++        with mock.patch("django.core.cache.cache.set") as cache_set:
++            self.assertEqual(get_access_token(), "tok-1")
++
++        cache_set.assert_called_once_with(
++            _token_cache_key(), "tok-1", timeout=3599 - 60
++        )
++
++    @mock.patch("mpesa_payments.services.requests.get")
++    def test_force_refresh_replaces_the_cached_token(self, get):
++        get.side_effect = [_response("tok-1"), _response("tok-2")]
++
++        self.assertEqual(get_access_token(), "tok-1")
++        self.assertEqual(get_access_token(force_refresh=True), "tok-2")
++        self.assertEqual(get_access_token(), "tok-2")
++        self.assertEqual(get.call_count, 2)
++
++    @mock.patch("mpesa_payments.services.requests.get")
++    def test_database_fallback_cannot_cross_credential_boundaries(self, get):
++        get.return_value = _response("first-key-token")
++        self.assertEqual(get_access_token(), "first-key-token")
++        cache.clear()
++
++        with override_settings(MPESA_CONSUMER_KEY="second-key"):
++            get.return_value = _response("second-key-token")
++            self.assertEqual(get_access_token(), "second-key-token")
++
++        self.assertEqual(get.call_count, 2)
++
++    @mock.patch("mpesa_payments.services.requests.get")
++    def test_database_row_restores_a_cache_miss_for_the_same_key(self, get):
++        get.return_value = _response("persistent-token")
++        self.assertEqual(get_access_token(), "persistent-token")
++        cache.clear()
++
++        self.assertEqual(get_access_token(), "persistent-token")
++        self.assertEqual(get.call_count, 1)
++        self.assertEqual(cache.get(_token_cache_key()), "persistent-token")
+diff --git a/payments/services.py b/payments/services.py
+index 8a7e956..05f1c16 100644
+--- a/payments/services.py
++++ b/payments/services.py
+@@ -12,6 +12,10 @@ from django.db import transaction
+ from django.utils import timezone
+ from requests.auth import HTTPBasicAuth
+ 
++from common.daraja_tokens import (
++    TOKEN_EXPIRY_MARGIN_SECONDS as DARAJA_TOKEN_EXPIRY_MARGIN_SECONDS,
++    token_cache_key,
++)
+ from common.money import money, require_whole_kes
+ from mpesa_payments.services import (
+     DARAAJA_PRODUCTS,
+@@ -444,13 +448,12 @@ class MpesaDarajaClient:
+     # Audit #8: Daraja tokens live ~1 hour (expires_in=3599). They used to be
+     # fetched on every STK push; now they are cached until shortly before
+     # expiry, per environment and consumer key.
+-    TOKEN_EXPIRY_MARGIN_SECONDS = 60
++    TOKEN_EXPIRY_MARGIN_SECONDS = DARAJA_TOKEN_EXPIRY_MARGIN_SECONDS
+ 
+     def _token_cache_key(self) -> str:
+-        import hashlib
+-
+-        digest = hashlib.sha256(f"{self.base_url}|{self.consumer_key}".encode()).hexdigest()[:24]
+-        return f"payments:daraja:oauth:{digest}"
++        # Keep this identical to the legacy mpesa_payments client's key.  A
++        # token fetched by either STK flow is therefore reused by both.
++        return token_cache_key(self.base_url, self.consumer_key)
+ 
+     def get_access_token(self) -> str:
+         from django.core.cache import cache
+diff --git a/services/pricing/test_availability_cache.py b/services/pricing/test_availability_cache.py
+new file mode 100644
+index 0000000..d4902c5
+--- /dev/null
++++ b/services/pricing/test_availability_cache.py
+@@ -0,0 +1,38 @@
++"""The calculator availability map is fingerprinted and briefly shared."""
++
++from unittest import mock
++
++from django.core.cache import cache
++from django.test import SimpleTestCase
++
++from services.pricing import calculator_config
++
++
++class CalculatorAvailabilityCacheTests(SimpleTestCase):
++    def setUp(self):
++        cache.clear()
++        self.addCleanup(cache.clear)
++
++    @mock.patch.object(calculator_config, "_availability_fingerprint", return_value="same-rate-card")
++    @mock.patch.object(calculator_config, "calculator_product_availability")
++    def test_map_is_reused_for_sixty_seconds(self, availability, fingerprint):
++        availability.side_effect = lambda key, definition: {"available": True, "key": key}
++        with mock.patch.object(calculator_config.cache, "set", wraps=cache.set) as cache_set:
++            first = calculator_config.calculator_product_availability_map()
++            second = calculator_config.calculator_product_availability_map()
++
++        self.assertEqual(first, second)
++        self.assertEqual(availability.call_count, len(calculator_config.PRODUCT_DEFINITIONS))
++        cache_set.assert_called_once()
++        self.assertEqual(cache_set.call_args.args[2], 60)
++
++    @mock.patch.object(calculator_config, "_availability_fingerprint", side_effect=["before", "after"])
++    @mock.patch.object(calculator_config, "calculator_product_availability")
++    def test_rate_card_fingerprint_changes_the_cache_key(self, availability, fingerprint):
++        availability.return_value = {"available": True}
++
++        calculator_config.calculator_product_availability_map()
++        calculator_config.calculator_product_availability_map()
++
++        self.assertEqual(fingerprint.call_count, 2)
++        self.assertEqual(availability.call_count, 2 * len(calculator_config.PRODUCT_DEFINITIONS))

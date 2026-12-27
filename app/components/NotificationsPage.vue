@@ -1,5 +1,6 @@
 <script setup lang="ts">
-const unread = useState('unread', () => 0)
+const { unread, changed } = useLive()
+const { formatRelative } = useRelativeTime()
 const { data, error, loading, reload } = useResource(() => api('me/notifications/'))
 const items = computed(() => asList(data.value))
 const { busy, run } = useAction()
@@ -13,6 +14,10 @@ async function open(n: any) {
   const to = appRoute(n.target_url || n.action_url)
   if (to) navigateTo(to)
 }
+// Both socket envelopes and the polling feed carry notification_id.  Reload
+// on either shape so fallback polling cannot leave the bell/list stale.
+watchLiveChanges(changed, () => { void reload() })
+
 async function markAll() {
   await run(() => api('me/notifications/mark-all-read/', { method: 'PATCH', body: {} }), 'All notifications marked as read.')
   unread.value = 0
@@ -28,7 +33,7 @@ async function markAll() {
           <li v-for="n in items" :key="n.id">
             <button type="button" class="raised-row flex items-start gap-3 p-4" @click="open(n)">
               <span :class="['mt-1.5 h-2 w-2 shrink-0 rounded-full', n.is_read ? 'bg-transparent' : 'bg-action']" />
-              <span class="min-w-0 flex-1"><span class="block text-sm font-semibold text-ink">{{ n.title }}</span><span class="mt-1 block text-xs text-muted">{{ text(n) }}</span><span class="mt-1 block text-[11px] text-muted">{{ dateTime(n.created_at) }}</span></span>
+              <span class="min-w-0 flex-1"><span class="block text-sm font-semibold text-ink">{{ n.title }}</span><span class="mt-1 block text-xs text-muted">{{ text(n) }}</span><time :datetime="n.created_at" :title="dateTime(n.created_at)" class="mt-1 block text-[11px] text-muted">{{ formatRelative(n.created_at) }}</time></span>
             </button>
           </li>
         </ul>

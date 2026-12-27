@@ -20,7 +20,7 @@ const points = [
       <p class="kicker">Managed printing in Kenya</p>
       <h1 class="mt-5 text-[clamp(3rem,7.5vw,6rem)] font-semibold leading-[.98] tracking-[-.03em] text-ink">Where's my job?<br>
         <span class="relative inline-block whitespace-nowrap text-logo">
-          Never call.
+          Never call Again.
           <svg class="absolute -bottom-3 left-0 h-3 w-full text-logo sm:-bottom-4 sm:h-4" viewBox="0 0 200 12" preserveAspectRatio="none" aria-hidden="true"><path d="M2 8 C 60 3, 140 10, 198 5" stroke="currentColor" stroke-width="4" fill="none" stroke-linecap="round" /></svg>
         </span>
       </h1>

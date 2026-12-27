@@ -12,11 +12,12 @@ const audience = ref('')
 const chat = computed(() => chats.value.find(c => c.audience === audience.value) || chats.value[0])
 const { busy, run } = useAction()
 onMounted(loadContacts)
-watch(changed, news => { if (news.some(n => n.managed_job_id === props.jobId)) { bundle.reload(); loadContacts() } })
-watch(chat, c => { if (c && props.role !== 'admin') markChatRead(c) })
-async function send(body: string, done: () => void) {
+watchLiveChanges(changed, news => { if (news.some(n => n.managed_job_id === props.jobId)) { bundle.reload(); loadContacts() } })
+watch(chat, c => { if (c && props.role !== 'admin') void markChatRead(c, props.role) }, { immediate: true })
+async function send(body: string, done: () => void, fail: () => void) {
   const result = await run(() => sendChat(props.role, chat.value!, body))
   if (result) { bundle.data.value = result; done() }
+  else fail()
 }
 </script>
 <template>

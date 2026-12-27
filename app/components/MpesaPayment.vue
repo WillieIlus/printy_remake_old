@@ -1,8 +1,10 @@
 <script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { money, normalisePhone, PHONE_PATTERN } from '../utils/format'
 import { paymentOutcome } from '../utils/payment'
 
 // Starts an M-Pesa STK push and then reports only what the server says about the payment.
-const props = defineProps<{ paymentId?: number; quoteId?: number; amount?: unknown }>()
+const props = defineProps<{ paymentId?: number; quoteId?: number; managedJobId?: number; amount?: unknown; readonly?: boolean }>()
 const emit = defineEmits<{ paid: [] }>()
 const phone = ref('')
 const state = ref<any>(null)
@@ -65,23 +67,48 @@ onMounted(() => {
     check(activePaymentId.value, false)
   }
 })
-watch(() => props.paymentId, (id) => {
+watch(() => [props.paymentId, props.managedJobId] as const, ([paymentId]) => {
   stop()
-  activePaymentId.value = id
-  if (!id) return
+  // A managed-job id identifies the checkout, not a payment row. Always poll
+  // the canonical payment id returned by the list or the STK response.
+  activePaymentId.value = paymentId
   state.value = null
-  loading.value = true
-  check(id, false)
+  error.value = ''
+  loading.value = Boolean(paymentId)
+  if (paymentId) check(paymentId, false)
 })
 
 async function pay() {
-  if (busy.value || loading.value || !outcome.value.canRetry) return
+  if (busy.value || loading.value || props.readonly || !outcome.value.canRetry) return
   error.value = ''
   if (!PHONE_PATTERN.test(phone.value.replace(/[\s()-]/g, ''))) { error.value = 'Enter a Safaricom number, for example 0712 345 678.'; return }
-  const body: Record<string, any> = { phone_number: normalisePhone(phone.value) }
-  if (activePaymentId.value) body.payment_id = activePaymentId.value
-  else body.quote_id = props.quoteId
-  const result = await run(() => api('payments/stk-push/', { method: 'POST', body }))
+  const phoneNumber = normalisePhone(phone.value)
+  // Canonical payment rows use the existing payment endpoint. A managed job
+  // without a row yet uses its server-priced checkout, which finds the pending
+  // payment on the job; the client never supplies an amount.
+  let result
+  if (props.managedJobId) {
+    // The job endpoint chooses the server-priced pending payment. Do not
+    // replace that flow with a quote/payment checkout when a list row exists.
+    result = await run(() => api(`managed-jobs/${props.managedJobId}/payments/mpesa/stk-push/`, {
+      method: 'POST',
+      body: { phone_number: phoneNumber },
+    }))
+  } else if (activePaymentId.value || props.quoteId) {
+    result = await run(() => api('payments/stk-push/', {
+      method: 'POST',
+      body: {
+        phone_number: phoneNumber,
+        ...(activePaymentId.value ? { payment_id: activePaymentId.value } : {}),
+        ...(props.quoteId && !activePaymentId.value ? { quote_id: props.quoteId } : {}),
+      },
+    }))
+  } else {
+    result = await run(() => api('payments/stk-push/', {
+      method: 'POST',
+      body: { phone_number: phoneNumber },
+    }))
+  }
   if (!result) {
     state.value = { status: 'unknown', state: 'unknown' }
     error.value = 'The payment request was not confirmed. Check the payment status before trying again.'
@@ -110,7 +137,7 @@ async function pay() {
     </div>
     <p v-if="loading && activePaymentId" class="text-sm text-muted" role="status">Checking the server payment status…</p>
     <p v-if="error" class="text-sm text-danger" role="alert">{{ error }}</p>
-    <form v-if="outcome.canRetry" class="space-y-3" @submit.prevent="pay">
+    <form v-if="outcome.canRetry && !readonly" class="space-y-3" @submit.prevent="pay">
       <label class="label" for="mpesa-phone">M-Pesa phone number</label>
       <input id="mpesa-phone" v-model="phone" class="field" inputmode="tel" autocomplete="tel" placeholder="07XX XXX XXX" :disabled="busy || loading">
       <button class="btn btn-primary w-full" :disabled="busy || loading || !outcome.canRetry">{{ busy ? 'Sending request…' : amount ? `Pay ${money(amount)} with M-Pesa` : 'Pay with M-Pesa' }}</button>

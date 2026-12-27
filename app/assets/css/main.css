@@ -29,6 +29,20 @@ button, a, select { -webkit-tap-highlight-color: transparent; }
 ::selection { background: #f4d9ce; }
 .app-surface { position:relative; isolation:isolate; background:var(--card-stock); border:1px solid var(--hairline); border-radius:16px; box-shadow:var(--shadow-paper); }
 .app-surface::before { content:''; position:absolute; inset:0; border-radius:inherit; pointer-events:none; z-index:-1; opacity:.5; background-image:radial-gradient(rgb(28 24 20 / .045) 1px,transparent 1px); background-size:3px 3px; }
+.app-surface.quote-card-declined,
+.app-surface.quote-card-overdue {
+  border-color: rgb(185 75 75 / .45);
+  background: #F7E9E7;
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / .75), 0 12px 28px -14px rgb(185 75 75 / .28);
+}
+.app-surface.quote-card-declined h2,
+.app-surface.quote-card-overdue h2 { color: #A34747; }
+.app-surface.app-surface-success {
+  border-color: rgb(47 191 113 / .55);
+  background: #EAF6EE;
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / .75), 0 12px 28px -14px rgb(24 107 67 / .28);
+}
+.app-surface.app-surface-success h2 { color: #186B43; }
 .soft-shadow { box-shadow:var(--shadow-paper); }
 /* Buttons: copied from the attached printy-calculator.html (.btn, .btn.primary, .btn.outline, .cta). */
 :root {
@@ -262,4 +276,114 @@ button:disabled, [role="button"][aria-disabled="true"] { cursor: not-allowed; }
   .chat-item.open::before, .chat-item.open::after { content:''; position:absolute; right:0; width:16px; height:16px; pointer-events:none; }
   .chat-item.open::before { top:-16px; background:radial-gradient(circle at 0 0, transparent 15.5px, var(--pane) 16px); }
   .chat-item.open::after { bottom:-16px; background:radial-gradient(circle at 0 100%, transparent 15.5px, var(--pane) 16px); }
+}
+
+/* ---------------------------------------------------------------------------
+   Role job and quote cards. These primitives are intentionally opt-in: the
+   global button colors and the completed/declined quote states stay unchanged.
+   --------------------------------------------------------------------------- */
+.role-info-card {
+  border-color: rgb(28 24 20 / .16);
+  background: #F6F4EE;
+}
+.role-info-card::before { opacity: .25; }
+.role-info-card .role-display {
+  border: 1px solid rgb(28 24 20 / .12);
+  background: #FFFDF8;
+  color: var(--ink);
+}
+.role-info-card .field {
+  border-color: rgb(28 24 20 / .18);
+  background: #FFFDF8;
+  color: var(--ink);
+}
+.role-info-card .field::placeholder { color: #8B857A; }
+
+.role-action-card {
+  border-color: #3A3D42;
+  background: #24272B;
+  color: #F6F4EE;
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / .06), 0 14px 30px -18px rgb(23 25 29 / .65);
+}
+.role-action-card::before { display: none; }
+.role-action-card h2,
+.role-action-card h3,
+.role-action-card h4,
+.role-action-card p,
+.role-action-card li,
+.role-action-card dt,
+.role-action-card dd,
+.role-action-card .text-ink,
+.role-action-card .text-muted { color: #F6F4EE; }
+.role-action-card .text-muted,
+.role-action-card .label,
+.role-action-card .mini-label { color: rgb(246 244 238 / .72); }
+.role-action-card .text-danger { color: #F3B4AC; }
+.role-action-card .text-action { color: #F58A3C; }
+.role-action-card a { color: #F6F4EE; }
+.role-action-card .field {
+  border-color: #55585E;
+  background: #292C30;
+  color: #F6F4EE;
+  box-shadow: inset 0 1px 3px rgb(0 0 0 / .22);
+}
+.role-action-card .field::placeholder { color: rgb(246 244 238 / .48); }
+.role-action-card .field:focus { border-color: #F07822; box-shadow: 0 0 0 3px rgb(240 120 34 / .2); }
+.role-action-card .role-display {
+  border: 1px solid #45484E;
+  background: #292C30;
+  color: #F6F4EE;
+}
+.role-action-card .btn-primary {
+  border-color: #F07822;
+  background: linear-gradient(180deg, #F58A3C 0%, #F07822 58%, #E96C18 100%);
+  color: #fff;
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / .25), 0 8px 16px -10px rgb(240 120 34 / .8);
+}
+.role-action-card .btn-secondary,
+.role-action-card .btn-quiet {
+  border-color: #DED5C8;
+  background: #F6F4EE;
+  color: #24272B;
+  box-shadow: inset 0 1px 0 #fff;
+}
+.role-action-card .btn-danger {
+  border-color: #EACBCA;
+  background: #F7E9E7;
+  color: #A34747;
+}
+.role-action-card .btn:focus-visible { outline-color: #F58A3C; }
+
+@media (prefers-reduced-motion: reduce) {
+  .role-action-card, .role-info-card { transition: none !important; }
+}
+
+.chat-typing { align-self:flex-start; color:#5f6575; font-size:12.5px; font-style:italic; padding:0 12px; animation:chat-typing-pulse 1.6s ease-in-out infinite; }
+@keyframes chat-typing-pulse { 0%,100% { opacity:.55; } 50% { opacity:1; } }
+
+/* Unread cards use a visual ribbon only; workflow status remains separate. */
+.new-ribbon {
+  position: absolute;
+  top: 0;
+  right: 0;
+  z-index: 2;
+  padding: 7px 14px 9px;
+  border-bottom-left-radius: 20px;
+  background: linear-gradient(180deg, #e85f00 0%, #d65200 60%);
+  color: #ffffff;
+  box-shadow: -2px 2px 0 rgb(168 48 26 / 0.14);
+  font-family: "Aglet Sans", ui-monospace, monospace;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  pointer-events: none;
+}
+.row-new {
+  background: linear-gradient(180deg, #fff8f1 0%, #fff1e3 100%);
+  box-shadow: inset 0 0 0 1px #f3c79e, 0 2px 8px -4px rgb(214 82 0 / 0.28);
+}
+.row-new:hover {
+  background: linear-gradient(180deg, #fff5ea 0%, #ffeddb 100%);
 }

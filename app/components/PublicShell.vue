@@ -1,19 +1,28 @@
 <script setup lang="ts">
 import { ArrowRight } from 'lucide-vue-next'
 const auth = useAuth()
+const route = useRoute()
+const { t } = useLocale()
+const returnQuery = computed(() => ({ next: route.fullPath }))
 </script>
 <template>
   <div class="min-h-screen bg-canvas">
     <header class="mx-auto flex max-w-[1240px] items-center justify-between gap-3 px-5 py-5 sm:px-8">
       <NuxtLink to="/" class="flex items-center gap-2.5"><img src="/brand/printy-logo.svg" alt="Printy" class="h-8 w-auto"></NuxtLink>
-      <nav class="ml-auto flex items-center text-xs font-semibold text-ink sm:text-sm" aria-label="Public">
-        <NuxtLink to="/track" class="px-2 py-3 hover:text-action sm:px-3">Track</NuxtLink>
-        <NuxtLink to="/quote" class="px-2 py-3 hover:text-action sm:px-3">Order</NuxtLink>
+      <nav class="hidden items-center gap-6 text-xs font-semibold text-muted md:flex">
+        <NuxtLink to="/products" class="hover:text-ink">{{ t('nav_services') }}</NuxtLink>
+        <NuxtLink to="/quote" class="hover:text-ink">{{ t('nav_calc') }}</NuxtLink>
+        <NuxtLink to="/track" class="hover:text-ink">{{ t('nav_track') }}</NuxtLink>
+        <NuxtLink to="/about" class="hover:text-ink">{{ t('nav_about') }}</NuxtLink>
+        <NuxtLink to="/contact" class="hover:text-ink">{{ t('nav_contact') }}</NuxtLink>
       </nav>
-      <ClientOnly>
-        <NuxtLink v-if="auth.user.value" :to="auth.home.value" class="btn btn-primary">My workspace <ArrowRight :size="14" /></NuxtLink>
-        <div v-else class="flex gap-2"><NuxtLink to="/auth/sign-in" class="btn btn-secondary">Sign in</NuxtLink><NuxtLink to="/auth/sign-up" class="btn btn-primary hidden sm:inline-flex">Create account</NuxtLink></div>
-      </ClientOnly>
+      <div class="flex items-center gap-2">
+        <LangToggle />
+        <ClientOnly>
+          <NuxtLink v-if="auth.user.value" :to="auth.home.value" class="btn btn-primary">{{ t('nav_workspace') }} <ArrowRight :size="14" /></NuxtLink>
+          <div v-else class="flex gap-2"><NuxtLink :to="{ path: '/auth/sign-in', query: returnQuery }" class="btn btn-secondary">{{ t('nav_signin') }}</NuxtLink><NuxtLink :to="{ path: '/auth/sign-up', query: returnQuery }" class="btn btn-primary hidden sm:inline-flex">{{ t('nav_signup') }}</NuxtLink></div>
+        </ClientOnly>
+      </div>
     </header>
     <main class="mx-auto max-w-[1240px] px-5 pb-16 pt-7 sm:px-8"><slot /></main>
     <footer class="border-t border-line bg-[#fffdfa]">

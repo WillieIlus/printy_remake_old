@@ -6,8 +6,8 @@ const join = () => navigateTo({ path: '/auth/sign-up', query: { role: 'manager',
 const steps = [
   ['Join with email', 'Create a free account and confirm your email.'],
   ['Quote the job', 'Buyers and your own clients come to your desk. You send one clear price.'],
-  ['Run production', 'Dispatch to a verified print shop and keep the job moving.'],
-  ['Get paid', 'Printy holds the payment and releases your payout after the job is ready and checked.'],
+  ['Run production', 'Dispatch to a print shop with a complete, live price list and keep the job moving.'],
+  ['Get paid', 'Printy holds the payment and releases your payout once the job is complete and the client confirms handover.'],
 ]
 </script>
 <template>

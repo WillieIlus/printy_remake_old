@@ -7,4 +7,4 @@ onMounted(async () => {
   if (match) await navigateTo(`/printer/jobs/${match.managed_job}`, { replace: true })
 })
 </script>
-<template><AppShell><PageHeader title="Assigned jobs" /><section class="app-surface overflow-hidden"><JobList role="printer" /></section></AppShell></template>
+<template><AppShell><PageHeader title="Assigned jobs" /><section class="app-surface role-info-card overflow-hidden"><JobList role="printer" /></section></AppShell></template>

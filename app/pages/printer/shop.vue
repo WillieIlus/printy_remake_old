@@ -25,8 +25,13 @@ async function saveSpeeds() {
   if (result) speeds.value = result.tiers
 }
 
+// Prefill from the account phone so the form starts mostly done.
+watchEffect(() => {
+  if (!create.phone_number && auth.user.value?.phone) create.phone_number = String(auth.user.value.phone)
+})
 async function createShop() {
   if (!(await run(() => api('shops/', { method: 'POST', body: { ...create } }), 'Shop created. Now add your prices.'))) return
+  localStorage.removeItem('printy-printer-applicant')
   await auth.fetchMe()
   await Promise.all([shops.reload(), card.reload()])
 }
@@ -43,13 +48,30 @@ async function save() {
   const result = await run(() => api('shops/rate-card/setup/', { method: 'PATCH', body }), 'Price list saved.')
   if (result) card.data.value = result
 }
+const missingSteps = ref<any[]>([])
 async function goLive() {
-  if (await run(() => api('shops/rate-card/onboarding-complete/', { method: 'POST', body: { shop_slug: shop.value.slug } }), 'Price list confirmed. An administrator will approve your shop.')) card.reload()
+  missingSteps.value = []
+  const done = await run(async () => {
+    try {
+      return await api('shops/rate-card/onboarding-complete/', { method: 'POST', body: { shop_slug: shop.value.slug } })
+    } catch (e: any) {
+      // Name every missing field here, not only in the toast.
+      missingSteps.value = e?.response?.data?.missing_steps || []
+      throw e
+    }
+  }, 'Price list confirmed. An administrator will approve your shop.')
+  if (done) card.reload()
 }
 </script>
 <template>
   <AppShell>
     <PageHeader title="My shop" subtitle="Your shop details and price list. Printy prices jobs from what you enter here." />
+    <ol class="mb-5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs font-semibold text-muted" aria-label="Shop setup steps">
+      <li>1 · Create your shop</li><li aria-hidden="true">→</li>
+      <li>2 · Add your prices</li><li aria-hidden="true">→</li>
+      <li>3 · Speeds you offer <span class="font-normal">(optional)</span></li><li aria-hidden="true">→</li>
+      <li>4 · Go live <span class="font-normal">(Printy approves your shop, then work can flow)</span></li>
+    </ol>
     <DataState :loading="shops.loading.value" :error="shops.error.value" @retry="shops.reload">
       <form v-if="!shop" class="app-surface max-w-xl space-y-3 p-5" @submit.prevent="createShop">
         <h2 class="font-bold text-ink">Create your shop</h2>
@@ -71,7 +93,8 @@ async function goLive() {
             </div>
           </section>
           <section class="app-surface overflow-x-auto p-5">
-            <h2 class="font-bold text-ink">Paper and printing (KES per sheet)</h2>
+            <h2 class="font-bold text-ink">2 · Your prices: paper and printing (KES per sheet)</h2>
+            <p class="mt-1 text-sm text-muted">Tick the offers you sell and fill in your prices. Printy prices every job from this list.</p>
             <table class="mt-3 w-full min-w-[640px] text-left text-sm [&_td]:py-1 [&_td]:pr-3 [&_th]:pr-4">
               <thead><tr class="mini-label"><th class="py-2">Offer</th><th>Paper</th><th>Paper cost</th><th>Print 1 side</th><th>Print 2 sides</th></tr></thead>
               <tbody>
@@ -86,7 +109,7 @@ async function goLive() {
             </table>
           </section>
           <section class="app-surface overflow-x-auto p-5">
-            <h2 class="font-bold text-ink">Finishing (KES)</h2>
+            <h2 class="font-bold text-ink">Your prices: finishing (KES)</h2>
             <table class="mt-3 w-full min-w-[520px] text-left text-sm [&_td]:py-1 [&_td]:pr-3 [&_th]:pr-4">
               <thead><tr class="mini-label"><th class="py-2">Offer</th><th>Finishing</th><th>Price</th><th>Minimum charge</th></tr></thead>
               <tbody>
@@ -99,10 +122,16 @@ async function goLive() {
               </tbody>
             </table>
           </section>
+          <div v-if="missingSteps.length" class="rounded-lg border border-line bg-canvas p-4" role="alert">
+            <p class="text-sm font-semibold text-ink">Your price list is not ready to go live yet. Still needed:</p>
+            <ul class="mt-2 space-y-1 text-sm text-muted">
+              <li v-for="s in missingSteps" :key="s.code"><b class="text-ink">{{ s.title }}.</b> {{ s.hint }}</li>
+            </ul>
+          </div>
           <div class="flex flex-wrap gap-3"><button class="btn btn-primary" :disabled="busy">Save price list</button><button type="button" class="btn btn-secondary" :disabled="busy" @click="goLive">Confirm and go live</button></div>
         </form>
         <form v-if="speeds.length" class="app-surface mt-5 p-5" @submit.prevent="saveSpeeds">
-          <h2 class="font-bold text-ink">Faster printing</h2>
+          <h2 class="font-bold text-ink">3 · Faster printing (optional)</h2>
           <p class="mt-1 text-sm text-muted">Clients can ask for a faster print. Tick what your shop can do. Printy adds the extra charge to your price.</p>
           <ul class="mt-3 space-y-2">
             <li v-for="t in speeds" :key="t.key" class="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-lg border border-line p-3 text-sm">

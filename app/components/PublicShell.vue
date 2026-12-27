@@ -27,8 +27,8 @@ const returnQuery = computed(() => ({ next: route.fullPath }))
     <main class="mx-auto max-w-[1240px] px-5 pb-16 pt-7 sm:px-8"><slot /></main>
     <footer class="border-t border-line bg-[#fffdfa]">
       <div class="mx-auto flex max-w-[1240px] flex-wrap items-center justify-between gap-3 px-5 py-6 text-xs text-muted sm:px-8">
-        <p><NuxtLink to="/" class="font-extrabold tracking-[.1em] text-ink">PRINTY</NuxtLink> · {{ t('footer_tag') }}</p>
-        <nav class="flex flex-wrap gap-4" aria-label="Legal and help"><NuxtLink to="/terms">Terms</NuxtLink><NuxtLink to="/privacy">Privacy</NuxtLink><NuxtLink to="/help">Help</NuxtLink><NuxtLink to="/join/manager">Become a print manager</NuxtLink></nav>
+        <p><NuxtLink to="/" class="font-extrabold tracking-[.1em] text-ink">PRINTY</NuxtLink> · Your printing, managed.</p>
+        <nav class="flex flex-wrap gap-4" aria-label="Footer"><NuxtLink to="/products">Printing services</NuxtLink><NuxtLink to="/quote">Calculator</NuxtLink><NuxtLink to="/about">About</NuxtLink><NuxtLink to="/contact">Contact</NuxtLink><NuxtLink to="/terms">Terms</NuxtLink><NuxtLink to="/privacy">Privacy</NuxtLink><NuxtLink to="/help">Help</NuxtLink><NuxtLink to="/join/manager">Become a print manager</NuxtLink></nav>
       </div>
     </footer>
   </div>

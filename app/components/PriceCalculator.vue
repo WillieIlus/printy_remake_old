@@ -665,4 +665,3 @@ async function submit() {
 </template>
 
 <style scoped src="~/assets/css/calculator.css"></style>
-<style src="~/assets/css/calculator-fonts.css"></style>

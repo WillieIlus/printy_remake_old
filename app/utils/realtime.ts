@@ -195,3 +195,55 @@ export function realtimeSocketUrl(apiBase?: string): string {
   url.hash = ''
   return url.toString()
 }
+
+// The guest/realtime UI uses the payload-based event shape while the
+// WebSocket compatibility layer above uses RealtimeEnvelope. Keep both APIs.
+export type RealtimeEvent = { type: string; payload: Record<string, any> }
+
+export type RealtimeChange = {
+  managed_job_id: number | null
+  quote_request_id: number | null
+  event: string
+}
+
+/** Fold one payload-based typing event into per-conversation typist lists. */
+export function applyTypingEvent(
+  typing: Record<string, number[]>,
+  event: RealtimeEvent,
+): Record<string, number[]> {
+  const payload = event?.payload || {}
+  const conversation = payload.conversation
+  const userId = payload.user_id
+  if (typeof conversation !== 'string' || typeof userId !== 'number') return typing
+  const next = { ...typing }
+  const typists = new Set(next[conversation] || [])
+  if (payload.typing) typists.add(userId)
+  else typists.delete(userId)
+  if (typists.size) next[conversation] = [...typists]
+  else delete next[conversation]
+  return next
+}
+
+/** Project payload-based events onto the small change shape used by the UI. */
+export function changedFromRealtimeEvent(event: RealtimeEvent): RealtimeChange | null {
+  const payload = event?.payload || {}
+  if (typeof payload.conversation === 'string') {
+    const match = payload.conversation.match(/^(job|quote):(\d+)/)
+    if (match) {
+      const targetId = id(match[2])
+      if (targetId) {
+        return match[1] === 'job'
+          ? { managed_job_id: targetId, quote_request_id: null, event: event.type }
+          : { managed_job_id: null, quote_request_id: targetId, event: event.type }
+      }
+    }
+  }
+  const objectId = id(payload.object_id)
+  if (objectId && payload.object_type === 'managed_job') {
+    return { managed_job_id: objectId, quote_request_id: null, event: event.type }
+  }
+  if (objectId && payload.object_type === 'quote_request') {
+    return { managed_job_id: null, quote_request_id: objectId, event: event.type }
+  }
+  return null
+}

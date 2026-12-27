@@ -84,5 +84,6 @@ function change(event: Event) {
       </main>
     </div>
     <BuyerRevisionDialog v-if="section === 'buyer'" />
+    <AppModal />
   </div>
 </template>

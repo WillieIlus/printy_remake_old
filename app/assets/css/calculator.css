@@ -975,3 +975,8 @@
   .paper-weight-control .chip { padding-inline: 11px; }
   .gsm-custom-row { max-width: 220px; }
 }
+
+/* Guest quote-by-phone panel (no-account request path). */
+.guest-panel { margin-top: 16px; border: 1px solid #e7dfd2; border-radius: 16px; background: #fffdf8; padding: 16px; display: grid; gap: 8px; }
+.guest-panel .guest-title { font-weight: 700; color: #1c1814; margin: 0; }
+.guest-panel .well-input { width: 100%; }

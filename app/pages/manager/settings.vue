@@ -1,1 +1,1 @@
-<template><AppShell><SettingsPage><ManagerProfile /></SettingsPage></AppShell></template>
+<template><AppShell><SettingsPage><ManagerProfile /><ReferralShare /></SettingsPage></AppShell></template>

@@ -354,3 +354,33 @@ button:disabled, [role="button"][aria-disabled="true"] { cursor: not-allowed; }
 @media (prefers-reduced-motion: reduce) {
   .role-action-card, .role-info-card { transition: none !important; }
 }
+
+.chat-typing { align-self:flex-start; color:#5f6575; font-size:12.5px; font-style:italic; padding:0 12px; animation:chat-typing-pulse 1.6s ease-in-out infinite; }
+@keyframes chat-typing-pulse { 0%,100% { opacity:.55; } 50% { opacity:1; } }
+
+/* Unread cards use a visual ribbon only; workflow status remains separate. */
+.new-ribbon {
+  position: absolute;
+  top: 0;
+  right: 0;
+  z-index: 2;
+  padding: 7px 14px 9px;
+  border-bottom-left-radius: 20px;
+  background: linear-gradient(180deg, #e85f00 0%, #d65200 60%);
+  color: #ffffff;
+  box-shadow: -2px 2px 0 rgb(168 48 26 / 0.14);
+  font-family: "Aglet Sans", ui-monospace, monospace;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  pointer-events: none;
+}
+.row-new {
+  background: linear-gradient(180deg, #fff8f1 0%, #fff1e3 100%);
+  box-shadow: inset 0 0 0 1px #f3c79e, 0 2px 8px -4px rgb(214 82 0 / 0.28);
+}
+.row-new:hover {
+  background: linear-gradient(180deg, #fff5ea 0%, #ffeddb 100%);
+}

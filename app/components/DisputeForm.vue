@@ -5,7 +5,7 @@ const emit = defineEmits<{ opened: [] }>()
 const reason = ref('')
 const { busy, run } = useAction()
 async function open() {
-  if (!window.confirm('Open a dispute? The job stops and payouts on this job are held until Printy has looked at it.')) return
+  if (!await confirmDialog({ title: 'Open a dispute?', message: 'The job stops and payouts on this job are held until Printy has looked at it.', confirmLabel: 'Open dispute', danger: true })) return
   if (await run(() => api(`managed-jobs/${props.jobId}/dispute/`, { method: 'POST', body: { reason: reason.value } }), 'Dispute opened. Printy will review it.')) { reason.value = ''; emit('opened') }
 }
 </script>

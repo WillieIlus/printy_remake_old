@@ -167,3 +167,103 @@ export function quoteRegistrationFields(draft: QuoteDraftState | null) {
     ...(draft.draftId ? { guest_draft_id: draft.draftId } : {}),
   }
 }
+
+// Guest persistence and post-auth return-path helpers from the incoming patch.
+// These are intentionally separate from the richer server-backed API above so
+// existing calculator drafts retain their metadata and server mapping.
+export const POST_AUTH_NEXT_KEY = 'printy-post-auth-next'
+
+export type QuoteDraft = {
+  productKey: string
+  inputs: Record<string, any>
+  location: string
+  notes: string
+  artwork: { artwork_token: string; filename: string } | null
+  managerId: string | null
+  speed: string
+  sessionKey: string
+}
+
+export type StorageLike = DraftStorage | undefined
+
+function parseGuestDraft(raw: string | null): QuoteDraft | null {
+  if (!raw) return null
+  try {
+    const draft = JSON.parse(raw)
+    return draft && typeof draft === 'object' && typeof draft.sessionKey === 'string' && draft.sessionKey
+      ? draft as QuoteDraft
+      : null
+  } catch {
+    return null
+  }
+}
+
+function guestStorage(storage: StorageLike): DraftStorage | undefined {
+  if (storage) return storage
+  return typeof window !== 'undefined' ? window.localStorage : undefined
+}
+
+export function loadQuoteDraft(local?: StorageLike, session?: StorageLike): QuoteDraft | null {
+  try {
+    const fromLocal = parseGuestDraft(local?.getItem(QUOTE_DRAFT_KEY) ?? null)
+    if (fromLocal) return fromLocal
+    const fromSession = parseGuestDraft(session?.getItem(QUOTE_DRAFT_KEY) ?? null)
+    if (fromSession) {
+      saveQuoteDraft(fromSession, local)
+      session?.removeItem(QUOTE_DRAFT_KEY)
+      return fromSession
+    }
+  } catch {
+    // Storage can be unavailable in private browsing or during SSR.
+  }
+  return null
+}
+
+export function saveQuoteDraft(draft: QuoteDraft, local?: StorageLike): void {
+  try {
+    guestStorage(local)?.setItem(QUOTE_DRAFT_KEY, JSON.stringify(draft))
+  } catch {
+    // Persistence is best-effort; the in-memory form still works.
+  }
+}
+
+export function clearQuoteDraft(local?: StorageLike, session?: StorageLike): void {
+  try {
+    guestStorage(local)?.removeItem(QUOTE_DRAFT_KEY)
+    session?.removeItem(QUOTE_DRAFT_KEY)
+  } catch {
+    // Best-effort cleanup.
+  }
+}
+
+/** Only same-origin absolute paths may be followed after sign-in. */
+export function sanitizeNext(value: unknown): string | null {
+  const next = typeof value === 'string' ? value : ''
+  return next.startsWith('/') && !next.startsWith('//') && !next.startsWith('/\\') ? next : null
+}
+
+export function rememberPostAuthNext(next: string, local?: StorageLike): void {
+  const safe = sanitizeNext(next)
+  if (!safe) return
+  try {
+    guestStorage(local)?.setItem(POST_AUTH_NEXT_KEY, safe)
+  } catch {
+    // Best-effort persistence.
+  }
+}
+
+export function peekPostAuthNext(local?: StorageLike): string | null {
+  try {
+    return sanitizeNext(guestStorage(local)?.getItem(POST_AUTH_NEXT_KEY))
+  } catch {
+    return null
+  }
+}
+
+export function clearPostAuthNext(local?: StorageLike): void {
+  try {
+    guestStorage(local)?.removeItem(POST_AUTH_NEXT_KEY)
+  } catch {
+    // Best-effort cleanup.
+  }
+}

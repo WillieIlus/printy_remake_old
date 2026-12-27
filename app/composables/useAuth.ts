@@ -39,6 +39,14 @@ export function useAuth() {
     return fetchMe()
   }
 
+  /** Phone-first sign-in: the verified number on the account plus password. */
+  async function loginByPhone(phone: string, password: string) {
+    activeRole.value = ''
+    localStorage.removeItem('printy-active-role')
+    await api('auth/login/', { method: 'POST', body: { phone, password } })
+    return fetchMe()
+  }
+
   async function logout() {
     try { await api('auth/logout/', { method: 'POST', body: {} }) } catch { /* the session is discarded either way */ }
     user.value = null
@@ -47,5 +55,5 @@ export function useAuth() {
     await navigateTo('/auth/sign-in')
   }
 
-  return { user, loaded, roles, role, home, fetchMe, login, logout, switchRole }
+  return { user, loaded, roles, role, home, fetchMe, login, loginByPhone, logout, switchRole }
 }

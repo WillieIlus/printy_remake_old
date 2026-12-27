@@ -40,6 +40,24 @@ export function relativeTime(value?: string | null, now: Date | number | string 
   return future ? `(in ${label})` : `(${label} ago)`
 }
 
+/** Compact relative label used by the shared AgoTime component. */
+export function timeAgo(value?: string | null, now: number = Date.now()) {
+  if (!value) return ''
+  const t = new Date(value).getTime()
+  if (Number.isNaN(t)) return String(value)
+  const s = Math.floor((now - t) / 1000)
+  if (s < 15) return 'just now'
+  if (s < 60) return `${s} seconds ago`
+  const m = Math.floor(s / 60)
+  if (m < 60) return m === 1 ? '1 minute ago' : `${m} minutes ago`
+  const h = Math.floor(m / 60)
+  if (h < 24) return h === 1 ? '1 hour ago' : `${h} hours ago`
+  const d = Math.floor(h / 24)
+  if (d === 1) return '1 day ago'
+  if (d < 7) return `${d} days ago`
+  return dateTime(value)
+}
+
 export function words(value?: string | null) {
   if (!value) return ''
   const text = String(value).replace(/[_-]+/g, ' ')

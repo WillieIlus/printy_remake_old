@@ -8,6 +8,7 @@ const TITLES: Record<string, Record<string, string>> = {
   production: { manager: 'The printer reported an issue', printer: 'You reported an issue. Your manager is looking at it.' },
   print_again: { manager: 'You sent this back to be printed again', printer: 'Print this job again' },
   delivery: { manager: 'The delivery did not succeed', printer: 'The delivery did not succeed. The manager is arranging a new one.', buyer: 'Your parcel could not be handed over. Your manager is arranging a new delivery.' },
+  artwork_changes: { buyer: 'Your manager requested changes to your artwork' },
 }
 const title = computed(() => TITLES[props.problem?.kind]?.[props.role])
 const manager = computed(() => props.role === 'manager')
@@ -27,7 +28,7 @@ async function act(action: string, message: string) {
     <div v-if="title" class="rounded-lg border border-line bg-canvas p-4" role="status">
       <p class="text-sm font-bold text-danger">{{ title }}</p>
       <p v-if="problem.note" class="mt-1 whitespace-pre-line text-sm text-ink">{{ problem.note }}</p>
-      <p v-if="problem.at" class="mt-1 text-xs text-muted">{{ dateTime(problem.at) }}</p>
+      <p v-if="problem.at" class="mt-1 text-xs text-muted"><AgoTime :at="problem.at" /></p>
       <button v-if="manager && problem.kind === 'production'" type="button" class="btn btn-primary mt-3" :disabled="busy" @click="act('continue', 'The printer can go on.')">Solved, continue production</button>
       <button v-if="manager && problem.kind === 'delivery'" type="button" class="btn btn-primary mt-3" :disabled="busy" @click="act('deliver_again', 'New delivery recorded. The code stays the same.')">Send it out again</button>
     </div>

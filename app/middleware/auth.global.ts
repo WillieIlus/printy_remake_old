@@ -14,7 +14,10 @@ export default defineNuxtRouteMiddleware(async (to) => {
   if (!PRIVATE.includes(section)) return
   if (!auth.user.value) return navigateTo({ path: '/auth/sign-in', query: { next: to.fullPath } })
   // A new printer signs up as a client and becomes "production" once their shop exists.
-  if (section === 'printer' && to.path.startsWith('/printer/shop')) return
+  // Shop setup and shop settings stay reachable for applicants (any signed-in
+  // user): the pages handle the no-shop state themselves and the backend
+  // enforces every permission. Hiding them here was the onboarding wall.
+  if (section === 'printer' && (to.path.startsWith('/printer/shop') || to.path.startsWith('/printer/settings'))) return
   if (!auth.roles.value.includes(section)) return navigateTo(auth.home.value)
   if (auth.role.value !== section) auth.switchRole(section)
 })

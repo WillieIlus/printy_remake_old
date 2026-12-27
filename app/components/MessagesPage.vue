@@ -116,7 +116,7 @@ const EMPTY: Record<UiRole, string> = {
         <div class="chat-panes">
           <ul :class="['chat-list', { 'max-md:hidden': picked }]" aria-label="Chats">
             <li v-for="c in shown" :key="c.key">
-              <button type="button" :class="['chat-item', { open: c.key === openKey }]" :aria-current="c.key === openKey || undefined" @click="pick(c.key)">
+              <button type="button" :class="['chat-item', { open: c.key === openKey, 'row-new': !!unreadOf(c) }]" :aria-current="c.key === openKey || undefined" @click="pick(c.key)">
                 <ChatAvatar :name="nameOf(c)" :src="contacts[c.key]?.avatar_url" :online="contacts[c.key]?.online" :size="46" />
                 <span class="min-w-0 flex-1"><b class="block truncate">{{ nameOf(c) }}</b><span class="block truncate text-xs text-[#5f6575]">{{ c.topic }}</span></span>
                 <time v-if="c.at" :datetime="c.at" class="shrink-0 text-[10px] text-[#5f6575]">{{ formatRelative(c.at) }}</time>

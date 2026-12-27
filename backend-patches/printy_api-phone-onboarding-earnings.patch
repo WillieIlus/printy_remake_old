@@ -1,0 +1,1320 @@
+diff --git a/accounts/serializers.py b/accounts/serializers.py
+index 10cb95b..4000fd2 100644
+--- a/accounts/serializers.py
++++ b/accounts/serializers.py
+@@ -342,7 +342,11 @@ class UserCreateSerializer(serializers.ModelSerializer):
+     guest_session_key = serializers.CharField(write_only=True, required=False, allow_blank=True, max_length=64)
+     guest_draft_id = serializers.IntegerField(write_only=True, required=False, allow_null=True)
+     shop_name = serializers.CharField(write_only=True, required=False, allow_blank=True, max_length=255)
+-    phone = serializers.CharField(write_only=True, required=False, allow_blank=True, allow_null=True, max_length=20)
++    # New accounts capture a phone at sign-up. It is stored normalized but
++    # deliberately unverified; the authenticated Settings flow proves ownership
++    # with an OTP after the user signs in. Legacy accounts without a phone are
++    # left untouched and are surfaced as missing by the payout UI.
++    phone = serializers.CharField(write_only=True, required=True, allow_blank=False, allow_null=False, max_length=20)
+ 
+     class Meta:
+         model = User
+@@ -377,7 +381,7 @@ class UserCreateSerializer(serializers.ModelSerializer):
+ 
+     def validate_phone(self, value):
+         if value in (None, ""):
+-            return ""
++            raise serializers.ValidationError("Enter the M-Pesa phone number you want to verify.")
+         try:
+             return normalize_mpesa_phone(str(value))
+         except DjangoValidationError:
+diff --git a/accounts/services/phone_verification.py b/accounts/services/phone_verification.py
+index 29cb543..5e9ec06 100644
+--- a/accounts/services/phone_verification.py
++++ b/accounts/services/phone_verification.py
+@@ -21,9 +21,11 @@ admin actions — for people who verify over a phone call.
+ 
+ Two independent switches decide how it is used:
+ 
+-* ``PHONE_OTP_ENABLED`` — OFF by default, because every code is a billable SMS.
+-  While off, both endpoints answer ``503 otp_paused`` and nothing is sent;
+-  staff verify numbers instead.
++* ``PHONE_OTP_ENABLED`` controls the self-service code flow. It defaults on
++  only for a local DEBUG stub, where the code is a fake and no SMS is sent.
++  Production defaults off; while off, both endpoints answer ``503 otp_paused``
++  and nothing is sent. Staff can still verify numbers instead. A real provider
++  remains an explicit deployment decision, not part of this local-only flow.
+ * ``PAYOUT_REQUIRE_VERIFIED_PHONE`` — OFF by default, so
+   :mod:`jobs.auto_payouts` pays a manager or shop owner on any valid number
+   saved on their profile and does **not** wait for this stamp. Turn it on to
+@@ -69,11 +71,12 @@ class PhoneMessageNotSent(PhoneVerificationError):
+ 
+ 
+ class PhoneVerificationPaused(PhoneVerificationError):
+-    """Self-service SMS verification is switched off (PHONE_OTP_ENABLED).
++    """Self-service code verification is switched off (PHONE_OTP_ENABLED).
+ 
+-    Every code costs a text message, so the flow ships disabled and is turned on
+-    only when the SMS budget is approved. Nothing is created and nothing is
+-    sent while it is off; staff verify numbers by hand instead.
++    Production ships paused because a real code costs a text message. A local
++    DEBUG stub may explicitly exercise the flow without sending anything.
++    Nothing is created and nothing is sent while it is off; staff verify numbers
++    by hand instead.
+     """
+ 
+     code = "otp_paused"
+@@ -87,7 +90,7 @@ class PhoneOtpRequest:
+ 
+ 
+ def otp_enabled() -> bool:
+-    """Whether the billable self-service SMS flow may run."""
++    """Whether the self-service code flow may run (local fake or real provider)."""
+     return bool(getattr(settings, "PHONE_OTP_ENABLED", False))
+ 
+ 
+diff --git a/accounts/test_audit_preregistration_takeover.py b/accounts/test_audit_preregistration_takeover.py
+index 6c5a12e..218bfb6 100644
+--- a/accounts/test_audit_preregistration_takeover.py
++++ b/accounts/test_audit_preregistration_takeover.py
+@@ -57,7 +57,7 @@ class _Base(TestCase):
+         patcher.start()
+         self.addCleanup(patcher.stop)
+ 
+-    def _register_as_attacker(self, email=VICTIM, phone=""):
++    def _register_as_attacker(self, email=VICTIM, phone="0712345678"):
+         payload = {"email": email, "password": ATTACKER_PASSWORD, "name": "Not The Owner"}
+         if phone:
+             payload["phone"] = phone
+@@ -98,7 +98,7 @@ class EmailConfirmationTodayTests(_Base):
+     def test_registering_the_same_address_again_in_another_case_is_refused(self):
+         self._register_as_attacker()
+         response = APIClient().post(
+-            "/api/auth/register/", {"email": "Victim@Example.com", "password": "Owner-Pass-123"}, format="json"
++            "/api/auth/register/", {"email": "Victim@Example.com", "password": "Owner-Pass-123", "phone": "0712345679"}, format="json"
+         )
+         self.assertEqual(response.status_code, 400, response.content)
+         self.assertEqual(User.objects.filter(email__iexact=VICTIM).count(), 1)
+diff --git a/accounts/test_audit_roles_oauth_tenancy.py b/accounts/test_audit_roles_oauth_tenancy.py
+index 389324f..c82d437 100644
+--- a/accounts/test_audit_roles_oauth_tenancy.py
++++ b/accounts/test_audit_roles_oauth_tenancy.py
+@@ -112,7 +112,7 @@ class SelfServicePrivilegeFieldTests(TestCase):
+ 
+ class RegistrationRoleAllowlistTests(TestCase):
+     def _register(self, path="/api/auth/register/", **payload):
+-        body = {"email": payload.pop("email", "new-user@test.ke"), "password": "Pass12345!", **payload}
++        body = {"email": payload.pop("email", "new-user@test.ke"), "password": "Pass12345!", "phone": "0712345678", **payload}
+         return APIClient().post(path, body, format="json")
+ 
+     def test_super_admin_and_production_are_rejected_on_every_signup_route(self):
+@@ -547,7 +547,7 @@ class AuthThrottleTests(TestCase):
+             client = APIClient()
+             codes = [
+                 client.post(
+-                    "/api/auth/register/", {"email": f"t{i}@test.ke", "password": "Pass12345!"}, format="json"
++                    "/api/auth/register/", {"email": f"t{i}@test.ke", "password": "Pass12345!", "phone": f"0712345{i:03d}"}, format="json"
+                 ).status_code
+                 for i in range(3)
+             ]
+diff --git a/accounts/test_email_confirmation_states.py b/accounts/test_email_confirmation_states.py
+index 6232cab..29c476b 100644
+--- a/accounts/test_email_confirmation_states.py
++++ b/accounts/test_email_confirmation_states.py
+@@ -177,6 +177,7 @@ class EmailConfirmationStatesTestCase(APITestCase):
+                 "password": "Pass12345",
+                 "name": "Round Trip",
+                 "role": "client",
++                "phone": "0712345678",
+             },
+             format="json",
+         )
+diff --git a/accounts/test_login_email_case.py b/accounts/test_login_email_case.py
+index 047de48..4e79c78 100644
+--- a/accounts/test_login_email_case.py
++++ b/accounts/test_login_email_case.py
+@@ -19,7 +19,7 @@ class LoginEmailCaseRegressionTestCase(TestCase):
+     def _register(self, email):
+         return self.client.post(
+             "/api/auth/register/",
+-            {"email": email, "password": "Pass12345", "name": "Case Test", "role": "client"},
++            {"email": email, "password": "Pass12345", "name": "Case Test", "role": "client", "phone": "0712345678"},
+             format="json",
+         )
+ 
+diff --git a/accounts/test_registration_email_activation.py b/accounts/test_registration_email_activation.py
+index 7673c6a..4b4e04c 100644
+--- a/accounts/test_registration_email_activation.py
++++ b/accounts/test_registration_email_activation.py
+@@ -32,6 +32,7 @@ class RegistrationEmailActivationFlowTestCase(TestCase):
+                 "password": self.password,
+                 "name": "Activation Test",
+                 "role": "client",
++                "phone": "0712345678",
+             },
+             format="json",
+         )
+diff --git a/accounts/test_registration_email_failure.py b/accounts/test_registration_email_failure.py
+index adf1863..c4e5ebb 100644
+--- a/accounts/test_registration_email_failure.py
++++ b/accounts/test_registration_email_failure.py
+@@ -32,6 +32,7 @@ class RegistrationSurvivesActivationEmailFailureTestCase(TestCase):
+             "password": "Pass12345",
+             "name": "Email Outage",
+             "role": "client",
++            "phone": "0712345678",
+         }
+ 
+     def test_registration_returns_201_and_keeps_the_account(self):
+diff --git a/accounts/test_registration_phone_deferral.py b/accounts/test_registration_phone_deferral.py
+index a50a462..ee693c6 100644
+--- a/accounts/test_registration_phone_deferral.py
++++ b/accounts/test_registration_phone_deferral.py
+@@ -2,48 +2,59 @@ from django.test import TestCase, override_settings
+ from rest_framework.test import APIClient
+ 
+ from accounts.models import User, UserProfile
++from accounts.services.phone_verification import profile_phone_status
+ from accounts.services.roles import resolve_user_roles
++from jobs import auto_payouts
+ 
+ 
+ @override_settings(ACCOUNT_EMAIL_VERIFICATION="none")
+ class RegistrationPhoneDeferralTestCase(TestCase):
++    """New sign-ups capture a phone; old missing-phone accounts are not invented."""
++
+     def setUp(self):
+         self.client = APIClient()
+ 
+-    def test_registration_succeeds_without_phone(self):
+-        response = self.client.post(
+-            "/api/auth/register/",
+-            {
+-                "email": "phone-deferred@test.com",
+-                "password": "Pass12345",
+-                "name": "Phone Deferred",
+-                "role": "client",
+-            },
+-            format="json",
+-        )
++    def test_registration_requires_phone_instead_of_silently_deferring_it(self):
++        for role, email in (("client", "phone-required-client@test.com"), ("partner", "phone-required-manager@test.com")):
++            with self.subTest(role=role):
++                response = self.client.post(
++                    "/api/auth/register/",
++                    {
++                        "email": email,
++                        "password": "Pass12345",
++                        "name": "Phone Required",
++                        "role": role,
++                    },
++                    format="json",
++                )
++                self.assertEqual(response.status_code, 400, response.content)
++                self.assertIn("phone", response.json().get("field_errors", {}))
++                self.assertFalse(User.objects.filter(email=email).exists())
+ 
+-        self.assertEqual(response.status_code, 201)
+-        user = User.objects.get(email="phone-deferred@test.com")
+-        self.assertEqual(user.role, User.Role.CLIENT)
+-        self.assertFalse(UserProfile.objects.filter(user=user, phone__gt="").exists())
+-    def test_manager_registration_succeeds_without_phone_and_stays_partner(self):
++    def test_manager_registration_captures_unverified_phone_and_keeps_partner_role(self):
+         response = self.client.post(
+             "/api/auth/register/",
+             {
+-                "email": "manager-phone-deferred@test.com",
++                "email": "manager-phone-captured@test.com",
+                 "password": "Pass12345",
+-                "name": "Manager Phone Deferred",
++                "name": "Manager Phone Captured",
+                 "role": "partner",
++                "phone": "0711 222 333",
+             },
+             format="json",
+         )
+ 
+-        self.assertEqual(response.status_code, 201)
+-        user = User.objects.get(email="manager-phone-deferred@test.com")
++        self.assertEqual(response.status_code, 201, response.content)
++        self.assertTrue(response.json()["phone_verification_required"])
++        self.assertEqual(response.json()["phone_status"], "unverified")
++        self.assertIn("Settings", response.json()["phone_next_action"])
++        user = User.objects.get(email="manager-phone-captured@test.com")
+         self.assertEqual(user.role, User.Role.PARTNER)
+         self.assertTrue(user.partner_profile_enabled)
+         self.assertEqual(resolve_user_roles(user), ["partner"])
+-        self.assertFalse(UserProfile.objects.filter(user=user, phone__gt="").exists())
++        profile = UserProfile.objects.get(user=user)
++        self.assertEqual(profile.phone_normalized, "254711222333")
++        self.assertIsNone(profile.phone_verified_at)
+ 
+         self.client.force_authenticate(user)
+         me_response = self.client.get("/api/users/me/")
+@@ -52,5 +63,16 @@ class RegistrationPhoneDeferralTestCase(TestCase):
+         self.assertEqual(payload["role"], "partner")
+         self.assertEqual(payload["primary_role"], "partner")
+         self.assertEqual(payload["home_route"], "/dashboard/partner")
++        self.assertFalse(payload["is_phone_verified"])
+ 
+-
++    def test_legacy_account_without_phone_stays_missing(self):
++        # Do not backfill or stamp a number for an existing account. The UI and
++        # payout evaluator must be able to tell the person what to do next.
++        user = User.objects.create_user(
++            email="legacy-no-phone@test.com", password="Pass12345", role=User.Role.PARTNER
++        )
++        UserProfile.objects.get_or_create(user=user)
++        status = profile_phone_status(user)
++        self.assertEqual(status["normalized"], "")
++        self.assertFalse(status["verified"])
++        self.assertEqual(auto_payouts.phone_blocker(user), auto_payouts.WAIT_PHONE_MISSING)
+diff --git a/accounts/test_shop_name_persistence.py b/accounts/test_shop_name_persistence.py
+index 0342fac..258f76e 100644
+--- a/accounts/test_shop_name_persistence.py
++++ b/accounts/test_shop_name_persistence.py
+@@ -22,6 +22,7 @@ class PrinterShopNamePersistenceTestCase(TestCase):
+             "password": "Pass12345",
+             "name": "Press Operator",
+             "shop_name": shop_name,
++            "phone": "0712345678",
+         }
+         payload.update(extra)
+         response = self.client.post("/api/auth/register/production/", payload, format="json")
+@@ -60,7 +61,7 @@ class PrinterShopNamePersistenceTestCase(TestCase):
+     def test_printer_signup_alone_creates_no_shop_and_no_production_role(self):
+         response = self.client.post(
+             "/api/auth/register/production/",
+-            {"email": "applicant@test.com", "password": "Pass12345", "shop_name": "Applicant Press"},
++            {"email": "applicant@test.com", "password": "Pass12345", "shop_name": "Applicant Press", "phone": "0712345678"},
+             format="json",
+         )
+ 
+diff --git a/accounts/test_signup_confirm_login_case.py b/accounts/test_signup_confirm_login_case.py
+index aa742fe..35c9987 100644
+--- a/accounts/test_signup_confirm_login_case.py
++++ b/accounts/test_signup_confirm_login_case.py
+@@ -26,6 +26,7 @@ class SignupConfirmLoginCaseEndToEndTests(TestCase):
+                 "password": "Pass12345",
+                 "name": "Round Trip",
+                 "role": "client",
++                "phone": "0712345678",
+             },
+             format="json",
+         )
+diff --git a/accounts/views.py b/accounts/views.py
+index 5db58ea..f89bb2a 100644
+--- a/accounts/views.py
++++ b/accounts/views.py
+@@ -75,11 +75,23 @@ class RegisterView(generics.CreateAPIView):
+         user = serializer.save()
+         headers = self.get_success_headers(serializer.data)
+         verification_required = getattr(django_settings, "ACCOUNT_EMAIL_VERIFICATION", "none") != "none"
++        # Sign-up captures the number but does not pretend that it has been
++        # proven. The next action is deliberately explicit: sign in, then use
++        # Settings to verify it. No payout or login state is inferred from the
++        # mere presence of a phone number.
+         return Response(
+             {
+-                "detail": "Check your email to activate your Printy account.",
++                "detail": (
++                    "Check your email to activate your Printy account. "
++                    if verification_required
++                    else "Your account is ready."
++                )
++                + " Sign in and verify your phone in Settings.",
+                 "email": user.email,
+                 "verification_required": verification_required,
++                "phone_verification_required": True,
++                "phone_status": "unverified",
++                "phone_next_action": "Sign in, then verify your phone in Settings.",
+                 "resend_available": True,
+                 "activation_email_sent": getattr(serializer, "activation_email_sent", False),
+                 "claimed_guest_draft_id": getattr(getattr(serializer, "claimed_guest_draft", None), "id", None),
+@@ -295,8 +307,8 @@ class PhoneVerificationRequestView(APIView):
+                 status=status.HTTP_200_OK,
+             )
+         if not service.otp_enabled():
+-            # PHONE_OTP_ENABLED is off: every code would be a billable SMS, so
+-            # the flow ships paused. Nothing is created, nothing is sent.
++            # Production leaves the real-SMS flow paused. A local DEBUG stub
++            # can explicitly enable the fake flow; nothing is sent while off.
+             return Response(
+                 {
+                     "detail": service.PAUSED_MESSAGE,
+@@ -333,14 +345,27 @@ class PhoneVerificationRequestView(APIView):
+                 {"detail": str(exc), "code": "otp_error"}, status=status.HTTP_400_BAD_REQUEST
+             )
+ 
++        from clients.services.messaging import is_local_fake_delivery
++
++        local_fake = is_local_fake_delivery(outcome.delivery_status)
++        if outcome.delivery_status == "queued" and not local_fake:
++            detail = "The messaging provider queued the code; delivery is not confirmed."
++        else:
++            detail = (
++                "Local test mode: the code was queued, but no SMS was sent."
++                if local_fake
++                else "We sent a verification code to your phone."
++            )
+         body = {
+-            "detail": "We sent a verification code to your phone.",
++            "detail": detail,
+             "code": "otp_sent",
+             "phone_masked": status_info["masked"],
+             "expires_at": outcome.challenge.expires_at.isoformat(),
+             "resend_cooldown_seconds": int(
+                 getattr(django_settings, "OTP_RESEND_COOLDOWN_SECONDS", 60)
+             ),
++            "delivery_status": outcome.delivery_status,
++            "local_fake": local_fake,
+         }
+         # Test seam only: the plaintext code is never echoed in production.
+         if getattr(django_settings, "CLIENT_OTP_ECHO", False):
+diff --git a/api/phone_views.py b/api/phone_views.py
+index 02e5f3e..ae278ec 100644
+--- a/api/phone_views.py
++++ b/api/phone_views.py
+@@ -17,9 +17,10 @@ from rest_framework.permissions import IsAuthenticated
+ from rest_framework.response import Response
+ from rest_framework.views import APIView
+ 
++from accounts.services import phone_verification as phone_service
+ from accounts.services.phone import normalize_phone, phone_is_linked_elsewhere, set_profile_phone
+ from clients.models import ClientOtp, MessageDelivery
+-from clients.services.messaging import send_client_message
++from clients.services.messaging import is_local_fake_delivery, send_client_message
+ from clients.services.otp import OtpError, OtpLocked, OtpThrottled, request_otp, verify_otp
+ from common.throttling import TrustedUserRateThrottle
+ 
+@@ -27,6 +28,17 @@ PURPOSE = ClientOtp.Purpose.PROFILE_PHONE
+ IN_USE = "This number is already confirmed on another account."
+ 
+ 
++def _otp_paused_response():
++    return Response(
++        {
++            "detail": phone_service.PAUSED_MESSAGE,
++            "code": phone_service.PhoneVerificationPaused.code,
++            "otp_paused": True,
++        },
++        status=status.HTTP_503_SERVICE_UNAVAILABLE,
++    )
++
++
+ class PhoneCodeRequestThrottle(TrustedUserRateThrottle):
+     scope = "client_otp_request"
+ 
+@@ -54,6 +66,8 @@ class ProfilePhoneView(APIView):
+         serializer = PhoneSerializer(data=request.data)
+         serializer.is_valid(raise_exception=True)
+         phone = serializer.validated_data["phone"]
++        if not phone_service.otp_enabled():
++            return _otp_paused_response()
+         try:
+             _, code = request_otp(phone_normalized=phone, purpose=PURPOSE)
+         except OtpThrottled as exc:
+@@ -61,7 +75,12 @@ class ProfilePhoneView(APIView):
+         except OtpError as exc:
+             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+         delivery = send_client_message(
+-            recipient=phone, message=f"Your Printy verification code is {code}.", redact=(code,)
++            recipient=phone,
++            message=f"Your Printy verification code is {code}.",
++            redact=(code,),
++            # This is the account holder requesting proof of their own number;
++            # a manager-message opt-out must not make verification impossible.
++            respect_opt_out=False,
+         )
+         if delivery.status == MessageDelivery.Status.SKIPPED_OPT_OUT:
+             return Response(
+@@ -73,10 +92,29 @@ class ProfilePhoneView(APIView):
+                 {"detail": "We could not send a verification code right now. Please try again later."},
+                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
+             )
+-        body = {"detail": f"We sent a code to {phone}."}
++        local_fake = is_local_fake_delivery(delivery.status)
++        if delivery.status == MessageDelivery.Status.QUEUED:
++            body = {
++                "detail": (
++                    "Local test mode: the code was queued, but no SMS was sent."
++                    if local_fake
++                    else "The messaging provider queued the code; delivery is not confirmed."
++                ),
++                "delivery_status": delivery.status,
++                "local_fake": local_fake,
++            }
++        else:
++            body = {
++                "detail": f"We sent a code to {phone}.",
++                "delivery_status": delivery.status,
++                "local_fake": False,
++            }
+         # Test seam only: the plaintext code is never echoed in production.
++        # Keep the legacy `code` key for older local clients and add an
++        # unambiguous `code_debug` key for the current UI.
+         if getattr(settings, "CLIENT_OTP_ECHO", False):
+             body["code"] = code
++            body["code_debug"] = code
+         return Response(body)
+ 
+ 
+@@ -88,6 +126,8 @@ class ProfilePhoneVerifyView(APIView):
+         serializer = PhoneCodeSerializer(data=request.data)
+         serializer.is_valid(raise_exception=True)
+         phone = serializer.validated_data["phone"]
++        if not phone_service.otp_enabled():
++            return _otp_paused_response()
+         try:
+             verify_otp(phone_normalized=phone, code=serializer.validated_data["code"], purpose=PURPOSE)
+         except OtpLocked as exc:
+@@ -102,4 +142,11 @@ class ProfilePhoneVerifyView(APIView):
+                 set_profile_phone(request.user, phone, verified=True)
+         except IntegrityError:
+             return Response({"detail": IN_USE}, status=status.HTTP_409_CONFLICT)
+-        return Response({"phone": phone, "is_phone_verified": True})
++        return Response(
++            {
++                "phone": phone,
++                "is_phone_verified": True,
++                "phone_status": "verified",
++                "next_action": "Your phone is verified. Payout eligibility still depends on the job and Printy review.",
++            }
++        )
+diff --git a/api/test_profile_phone.py b/api/test_profile_phone.py
+index fb0feaa..ae7a410 100644
+--- a/api/test_profile_phone.py
++++ b/api/test_profile_phone.py
+@@ -1,5 +1,7 @@
+ """Confirming your own phone number with a code by SMS."""
+ 
++from unittest import mock
++
+ from django.core.cache import cache
+ from django.test import TestCase, override_settings
+ from rest_framework.test import APIClient
+@@ -27,6 +29,36 @@ class ProfilePhoneTests(TestCase):
+     def _profile(self):
+         return UserProfile.objects.get(user=self.user)
+ 
++    def test_local_fake_response_never_claims_an_sms_was_sent(self):
++        sent = self._send("0712345678")
++        self.assertEqual(sent.status_code, 200, sent.content)
++        body = sent.json()
++        self.assertTrue(body["local_fake"])
++        self.assertEqual(body["delivery_status"], "queued")
++        self.assertIn("no SMS was sent", body["detail"])
++
++    @override_settings(MESSAGE_PROVIDER="africastalking")
++    @mock.patch("api.phone_views.send_client_message")
++    def test_real_provider_queued_status_is_not_called_a_local_fake(self, send):
++        send.return_value = MessageDelivery(
++            recipient="254712345678",
++            provider="africastalking",
++            status=MessageDelivery.Status.QUEUED,
++        )
++        response = self._send()
++        self.assertEqual(response.status_code, 200, response.content)
++        self.assertFalse(response.json()["local_fake"])
++        self.assertIn("delivery is not confirmed", response.json()["detail"])
++
++    @override_settings(PHONE_OTP_ENABLED=False)
++    def test_paused_flow_creates_no_delivery(self):
++        before = MessageDelivery.objects.count()
++        response = self._send("0712345678")
++        self.assertEqual(response.status_code, 503, response.content)
++        self.assertEqual(response.json()["code"], "otp_paused")
++        self.assertTrue(response.json()["otp_paused"])
++        self.assertEqual(MessageDelivery.objects.count(), before)
++
+     def test_number_is_stored_after_the_right_code(self):
+         sent = self._send()
+         self.assertEqual(sent.status_code, 200, sent.content)
+@@ -58,7 +90,12 @@ class ProfilePhoneTests(TestCase):
+     def test_bad_number_opted_out_number_and_signed_out(self):
+         self.assertEqual(self._send("12345").status_code, 400)
+         ClientContactPreference.objects.create(phone_normalized="254712345678", opted_out=True)
+-        self.assertEqual(self._send().status_code, 400)
++        # Verifying your own number is a service message, not marketing; an
++        # opt-out must not make it impossible to prove ownership.
++        sent = self._send()
++        self.assertEqual(sent.status_code, 200, sent.content)
++        self.assertEqual(self._verify(sent.json()["code"]).status_code, 200)
++        self.assertIsNotNone(self._profile().phone_verified_at)
+         self.api.force_authenticate(None)
+         self.assertIn(self._send().status_code, (401, 403))
+ 
+diff --git a/clients/services/messaging.py b/clients/services/messaging.py
+index 778f06d..8d8ad49 100644
+--- a/clients/services/messaging.py
++++ b/clients/services/messaging.py
+@@ -56,6 +56,21 @@ def stub_messaging_allowed() -> bool:
+     return bool(getattr(settings, "DEBUG", False)) or app_env in {"local", "dev", "development", "test"}
+ 
+ 
++def is_local_fake_delivery(delivery_status: str) -> bool:
++    """Whether a queued result is the explicit local/test stub, not a provider.
++
++    A real asynchronous provider can also return ``queued``.  Check the
++    configured provider and the local/test permission as well as the status so
++    an API response never mislabels that delivery as a fake SMS.
++    """
++    provider = str(getattr(settings, "MESSAGE_PROVIDER", "stub") or "stub").strip().lower()
++    return bool(
++        provider in {"stub", "local"}
++        and stub_messaging_allowed()
++        and delivery_status == MessageDelivery.Status.QUEUED
++    )
++
++
+ def mask_recipient(recipient: str) -> str:
+     value = str(recipient or "")
+     if len(value) <= 4:
+@@ -326,6 +341,7 @@ __all__ = [
+     "MessagingProvider",
+     "StubMessagingProvider",
+     "get_provider",
++    "is_local_fake_delivery",
+     "mask_recipient",
+     "redact_text",
+     "stub_messaging_allowed",
+diff --git a/clients/test_local_messaging.py b/clients/test_local_messaging.py
+new file mode 100644
+index 0000000..01b4231
+--- /dev/null
++++ b/clients/test_local_messaging.py
+@@ -0,0 +1,52 @@
++"""The SMS abstraction has a real local fake and no hidden network fallback."""
++from unittest import mock
++
++from django.test import SimpleTestCase, override_settings
++
++from clients.services.messaging import (
++    DeliveryResult,
++    MessagingProvider,
++    StubMessagingProvider,
++    get_provider,
++    is_local_fake_delivery,
++)
++
++
++@override_settings(MESSAGE_STUB_ALLOWED=None)
++class LocalMessagingFakeTests(SimpleTestCase):
++    @override_settings(DEBUG=True, APP_ENV="local", MESSAGE_PROVIDER="stub")
++    def test_local_fake_implements_the_interface_and_queues_without_network(self):
++        provider = get_provider()
++        self.assertIsInstance(provider, MessagingProvider)
++        self.assertIsInstance(provider, StubMessagingProvider)
++        with mock.patch("urllib.request.urlopen") as urlopen, mock.patch("requests.post") as post:
++            result = provider.send(recipient="254712345678", body="local test", channel="sms")
++        self.assertTrue(result.ok)
++        self.assertTrue(result.queued)
++        self.assertFalse(result.raw)
++        urlopen.assert_not_called()
++        post.assert_not_called()
++
++    @override_settings(DEBUG=False, APP_ENV="production", MESSAGE_PROVIDER="stub")
++    def test_local_fake_fails_closed_outside_local_development(self):
++        result = StubMessagingProvider().send(recipient="254712345678", body="must not send", channel="sms")
++        self.assertIsInstance(result, DeliveryResult)
++        self.assertFalse(result.ok)
++        self.assertFalse(result.queued)
++        self.assertIn("not sent", result.error)
++
++    @override_settings(DEBUG=True, APP_ENV="local", MESSAGE_PROVIDER="stub")
++    def test_only_the_local_stub_queued_status_is_a_fake(self):
++        self.assertTrue(is_local_fake_delivery("queued"))
++        self.assertFalse(is_local_fake_delivery("sent"))
++
++    @override_settings(DEBUG=False, APP_ENV="production", MESSAGE_PROVIDER="africastalking", MESSAGE_STUB_ALLOWED=True)
++    def test_real_provider_queued_status_is_not_mislabelled_as_a_fake(self):
++        self.assertFalse(is_local_fake_delivery("queued"))
++
++    @override_settings(DEBUG=False, APP_ENV="production", MESSAGE_PROVIDER="stub")
++    def test_unknown_provider_does_not_silently_become_a_real_sender(self):
++        with override_settings(MESSAGE_PROVIDER="not-a-provider"):
++            provider = get_provider()
++        self.assertIsInstance(provider, StubMessagingProvider)
++        self.assertFalse(provider.send(recipient="254712345678", body="x", channel="sms").ok)
+diff --git a/config/settings.py b/config/settings.py
+index 86b7f6c..0423a8d 100644
+--- a/config/settings.py
++++ b/config/settings.py
+@@ -517,17 +517,24 @@ OTP_LENGTH = int(os.environ.get("OTP_LENGTH", "6"))
+ OTP_TTL_MINUTES = int(os.environ.get("OTP_TTL_MINUTES", "10"))
+ OTP_MAX_ATTEMPTS = int(os.environ.get("OTP_MAX_ATTEMPTS", "5"))
+ OTP_RESEND_COOLDOWN_SECONDS = int(os.environ.get("OTP_RESEND_COOLDOWN_SECONDS", "60"))
+-# Test seam only — never enable in production: echoes the OTP in the API reply.
+-CLIENT_OTP_ECHO = os.environ.get("CLIENT_OTP_ECHO", "false").lower() in ("1", "true", "yes")
++# The stub is a local fake, not a delivery provider. In a local DEBUG build it
++# is useful to exercise the complete OTP UI without buying SMS. Production with
++# the stub keeps both switches off. The code-echo test seam is additionally
++# restricted to local/dev/test environments, even if its environment variable
++# is accidentally set on a production server.
++LOCAL_SMS_FAKE = str(MESSAGE_PROVIDER or "stub").strip().lower() in {"stub", "local"}
++_LOCAL_OTP_ENV = APP_ENV in {"local", "dev", "development", "test"}
++_LOCAL_OTP_DEFAULT = str(bool(DEBUG and LOCAL_SMS_FAKE and _LOCAL_OTP_ENV)).lower()
++_CLIENT_OTP_ECHO_REQUESTED = os.environ.get("CLIENT_OTP_ECHO", _LOCAL_OTP_DEFAULT).lower() in ("1", "true", "yes")
++CLIENT_OTP_ECHO = _LOCAL_OTP_DEFAULT == "true" and _CLIENT_OTP_ECHO_REQUESTED
+ 
+ # Spend gate for self-service phone verification
+-# (POST /api/auth/phone/request-code/). Every request sends one billable SMS, so
+-# this is OFF unless explicitly enabled: a deployment never starts paying for
+-# verification texts by accident. While it is off the endpoints answer 503
++# (POST /api/auth/phone/request-code/). A real provider remains opt-in because
++# every code can be billable. The local stub may exercise the flow in DEBUG
++# mode because it sends nothing. While it is off the endpoints answer 503
+ # `otp_paused` and nothing is created or sent; numbers are verified with
+ # `manage.py verify_profile_phone` (or the UserProfile admin actions) instead.
+-# Flip PHONE_OTP_ENABLED=true once the SMS budget is approved.
+-PHONE_OTP_ENABLED = os.environ.get("PHONE_OTP_ENABLED", "").strip().lower() in (
++PHONE_OTP_ENABLED = os.environ.get("PHONE_OTP_ENABLED", _LOCAL_OTP_DEFAULT).strip().lower() in (
+     "1",
+     "true",
+     "yes",
+diff --git a/config/test_settings.py b/config/test_settings.py
+index 7a5360f..6b90513 100644
+--- a/config/test_settings.py
++++ b/config/test_settings.py
+@@ -75,10 +75,9 @@ for _name, _value in _DEFAULT_TEST_ENV.items():
+ 
+ from .settings import *  # noqa: E402,F401,F403
+ 
+-# The self-service phone-verification flow sends one billable SMS per request,
+-# so it ships OFF (PHONE_OTP_ENABLED unset) and is switched on here only so the
+-# suite can exercise the endpoints. The paused behaviour is asserted with
+-# override_settings(PHONE_OTP_ENABLED=False).
++# Production leaves the real-SMS flow off. Tests explicitly enable the local
++# code flow so the endpoints can be exercised without a provider; the paused
++# behaviour is asserted with override_settings(PHONE_OTP_ENABLED=False).
+ PHONE_OTP_ENABLED = True
+ 
+ SQLITE_DATABASE_NAME = os.environ.get("SQLITE_DATABASE_NAME", "printy_test.sqlite3")
+diff --git a/jobs/auto_payouts.py b/jobs/auto_payouts.py
+index cea3ef4..7c3aa69 100644
+--- a/jobs/auto_payouts.py
++++ b/jobs/auto_payouts.py
+@@ -338,10 +338,12 @@ def evaluate_job(job: ManagedJob) -> JobEvaluation:
+     from jobs.settlement_compat import get_financial_split_for_job
+ 
+     ev = JobEvaluation()
+-    if str(job.status) != ManagedJobStatus.COMPLETED:
+-        ev.waiting_reason = WAIT_JOB_NOT_COMPLETED
+-    elif dispute_open(job):
++    # A dispute is the more specific and actionable state. Do not let the
++    # disputed workflow status hide it behind a generic "not completed" label.
++    if dispute_open(job):
+         ev.waiting_reason = WAIT_DISPUTE_OPEN
++    elif str(job.status) != ManagedJobStatus.COMPLETED:
++        ev.waiting_reason = WAIT_JOB_NOT_COMPLETED
+     elif job.payout_hold:
+         ev.waiting_reason = WAIT_LATENESS_HOLD
+     elif not payment_verified(job):
+@@ -976,6 +978,155 @@ def retry_payout(payout: P, *, actor, reason: str) -> P:
+ 
+ # --- read-only summaries -------------------------------------------------------------------
+ 
++
++def _mask_msisdn(value: str) -> str:
++    """Mask a phone for a recipient-facing projection (never return it raw)."""
++    text = str(value or "")
++    if not text:
++        return ""
++    if len(text) <= 4:
++        return "*" * len(text)
++    if len(text) <= 7:
++        return f"{text[:1]}{'*' * (len(text) - 2)}{text[-1:]}"
++    return f"{text[:4]}{'*' * max(3, len(text) - 7)}{text[-3:]}"
++
++
++def recipient_phone_state(user) -> dict:
++    """Describe phone proof separately from whether a payout may use the number.
++
++    ``status`` is deliberately ``unverified`` for a valid saved number even
++    while ``PAYOUT_REQUIRE_VERIFIED_PHONE`` is off. ``payable`` records the
++    policy decision; it must never be used as a synonym for ``verified``.
++    """
++    if user is None:
++        return {
++            "status": "missing",
++            "verified": False,
++            "payable": False,
++            "masked": "",
++            "blocker": WAIT_NO_RECIPIENT,
++        }
++    candidate = stored_msisdn(user)
++    if not candidate:
++        return {
++            "status": "missing",
++            "verified": False,
++            "payable": False,
++            "masked": "",
++            "blocker": WAIT_PHONE_MISSING,
++        }
++    verified = phone_is_verified(user)
++    valid = is_valid_msisdn(candidate)
++    if not valid:
++        return {
++            "status": "invalid",
++            "verified": False,
++            "payable": False,
++            "masked": _mask_msisdn(candidate),
++            "blocker": WAIT_PHONE_INVALID,
++        }
++    strict = require_verified_phone()
++    return {
++        "status": "verified" if verified else "unverified",
++        "verified": verified,
++        "payable": bool(valid and (verified or not strict)),
++        "masked": _mask_msisdn(candidate),
++        "blocker": WAIT_PHONE_UNVERIFIED if strict and not verified else "",
++    }
++
++
++def _payout_action(payout: P, *, admin: bool) -> dict:
++    """Return an action without inventing a payout date or retry promise."""
++    job = payout.managed_job
++    reason = str(payout.waiting_reason or "")
++    if payout.status == P.STATUS_RELEASED:
++        if payout.disbursement_mode == P.DISBURSEMENT_MANUAL:
++            return {"code": "paid_externally", "text": "Paid outside Printy. The transfer reference is recorded; no further payout action is needed."}
++        return {"code": "paid", "text": "Paid. The M-Pesa reference is recorded; no further payout action is needed."}
++    if payout.status == P.STATUS_PROCESSING:
++        return {"code": "check_status", "text": "M-Pesa is processing this payout. Check the status again later; do not start another payout."}
++    if payout.status == P.STATUS_NEEDS_REVIEW:
++        return {
++            "code": "admin_review" if admin else "contact_support",
++            "text": (
++                "Review the payout and check the M-Pesa statement before approving or retrying it."
++                if admin
++                else "Printy must review this payout. Check the M-Pesa statement before any retry; you cannot retry it here."
++            ),
++        }
++    if payout.status == P.STATUS_FAILED:
++        return {
++            "code": "retry_or_review" if admin else "contact_support",
++            "text": (
++                "Review the provider failure, then retry or record a verified external transfer."
++                if admin
++                else "The payout failed or needs review. Contact Printy support before trying again; do not pay twice."
++            ),
++        }
++    if payout.status == P.STATUS_CANCELLED:
++        return {"code": "contact_support", "text": "This payout was cancelled. Contact Printy support if you expected payment."}
++    if payout.status == P.STATUS_ON_HOLD or dispute_open(job) or getattr(job, "payout_hold", False):
++        return {
++            "code": "resolve_hold",
++            "text": (
++                "Resolve the open dispute before this payout can be paid."
++                if dispute_open(job)
++                else "A payout hold is active. Contact Printy support for the next step."
++            ),
++        }
++    if reason == WAIT_PHONE_MISSING:
++        return {"code": "verify_phone", "text": "Add a M-Pesa phone number in Settings, then verify it with a code."}
++    if reason == WAIT_PHONE_INVALID:
++        return {"code": "verify_phone", "text": "Update your M-Pesa phone number in Settings, then verify it with a code."}
++    if reason == WAIT_PHONE_UNVERIFIED:
++        return {"code": "verify_phone", "text": "Verify the saved phone number in Settings before this payout can be sent."}
++    if reason == WAIT_DISPUTE_OPEN:
++        return {"code": "resolve_hold", "text": "Resolve the open dispute before this payout can be paid."}
++    if reason == WAIT_PAYMENT_NOT_VERIFIED:
++        return {"code": "await_payment", "text": "The client payment is not confirmed yet. Do not start another payment while its status is being checked."}
++    if reason == WAIT_JOB_NOT_COMPLETED:
++        return {"code": "await_completion", "text": "Wait until the job is completed and confirmed before the payout is released."}
++    if reason == WAIT_LATENESS_HOLD:
++        return {"code": "resolve_hold", "text": "A payout hold is active. Contact Printy support for the next step."}
++    if reason == WAIT_CANNOT_RECEIVE_PAYOUTS or reason == WAIT_NO_RECIPIENT:
++        return {"code": "contact_support", "text": "Contact Printy support to review payout eligibility."}
++    if reason:
++        return {"code": "admin_review" if admin else "contact_support", "text": "Printy must review this payout before it can be paid."}
++    return {"code": "await_release", "text": "Waiting for Printy to review and release this payout. No payout date is promised yet."}
++
++
++def _payout_state_label(payout: P) -> str:
++    if payout.status == P.STATUS_RELEASED:
++        return "Paid"
++    if payout.status == P.STATUS_PROCESSING:
++        return "M-Pesa processing"
++    if payout.status == P.STATUS_FAILED:
++        return "Failed — review needed"
++    if payout.status == P.STATUS_NEEDS_REVIEW:
++        return "Needs review"
++    if payout.status == P.STATUS_ON_HOLD:
++        return "On hold"
++    if payout.status == P.STATUS_CANCELLED:
++        return "Cancelled"
++    job = payout.managed_job
++    # The job is the source of truth for a newly opened dispute/hold. Older
++    # payout rows may still carry a generic job-completion waiting reason.
++    if dispute_open(job):
++        return "Held for dispute"
++    if getattr(job, "payout_hold", False):
++        return "On hold"
++    reason = str(payout.waiting_reason or "")
++    if reason == WAIT_DISPUTE_OPEN:
++        return "Held for dispute"
++    if reason in {WAIT_PHONE_MISSING, WAIT_PHONE_INVALID, WAIT_PHONE_UNVERIFIED}:
++        return "Phone action needed"
++    if reason == WAIT_PAYMENT_NOT_VERIFIED:
++        return "Awaiting payment confirmation"
++    if reason == WAIT_JOB_NOT_COMPLETED:
++        return "Awaiting job completion"
++    return "Payout pending"
++
++
+ def payout_row(payout: P, *, admin: bool = True) -> dict:
+     row = {
+         "id": payout.id,
+@@ -992,6 +1143,45 @@ def payout_row(payout: P, *, admin: bool = True) -> dict:
+         "released_at": payout.released_at,
+         "transfer_reference": payout.transfer_reference,
+     }
++    job = payout.managed_job
++    phone = recipient_phone_state(payout.recipient)
++    action = _payout_action(payout, admin=admin)
++    is_open = payout.status not in {P.STATUS_RELEASED, P.STATUS_CANCELLED}
++    blocker_codes = []
++    if is_open and dispute_open(job):
++        blocker_codes.append(WAIT_DISPUTE_OPEN)
++    if is_open and getattr(job, "payout_hold", False):
++        blocker_codes.append(WAIT_LATENESS_HOLD)
++    if is_open and payout.waiting_reason:
++        blocker_codes.append(payout.waiting_reason)
++    if is_open and phone["blocker"]:
++        blocker_codes.append(phone["blocker"])
++    # Preserve order while avoiding duplicate codes from the job and row
++    # evaluators. The UI can show these as warnings without changing status.
++    blocker_codes = list(dict.fromkeys(blocker_codes))
++    row.update(
++        {
++            "job_status": str(getattr(job, "status", "") or ""),
++            "payment_status": str(getattr(job, "payment_status", "") or ""),
++            "dispute_open": dispute_open(job),
++            "payout_hold": bool(getattr(job, "payout_hold", False)),
++            "state_label": _payout_state_label(payout),
++            "next_action_code": action["code"],
++            "next_action": action["text"],
++            "blocker_codes": blocker_codes,
++            "phone_status": phone["status"],
++            "phone_verified": phone["verified"],
++            "phone_payable": phone["payable"],
++            "phone_masked": phone["masked"],
++            "phone_verification_warning": (
++                "The saved phone number has not been verified."
++                if phone["status"] == "unverified"
++                else ""
++            ),
++            "can_retry": bool(admin and payout.status == P.STATUS_FAILED),
++            "can_approve": bool(admin and payout.status == P.STATUS_NEEDS_REVIEW),
++        }
++    )
+     if admin:
+         row.update(
+             {
+diff --git a/jobs/payout_run_services.py b/jobs/payout_run_services.py
+index 07e217f..1af047b 100644
+--- a/jobs/payout_run_services.py
++++ b/jobs/payout_run_services.py
+@@ -254,16 +254,31 @@ def _recipient_payload(user) -> dict:
+             "name": "",
+             "phone_masked": "",
+             "phone_status": "missing",
++            "verification_status": "missing",
++            "payable_status": "missing",
+             "verified": False,
++            "phone_payable": False,
++            "phone_verification_warning": "",
+         }
+     info = recipient_phone_info(user)
++    # Keep the payable status for the admin execution logic, but expose the
++    # proof state separately. A valid unverified number is not presented as a
++    # verified number just because the current policy permits it.
++    proof = auto_payouts.recipient_phone_state(user)
+     return {
+         "id": user.id,
+         "name": getattr(user, "name", "") or getattr(user, "email", "") or "",
+         "phone_masked": info["masked"],
+-        "phone_status": info["status"],
+-        "verified": info["status"] == "verified",
+-        "phone_payable": info["status"] in {"verified", "usable"},
++        "phone_status": proof["status"],
++        "verification_status": proof["status"],
++        "payable_status": info["status"],
++        "verified": proof["verified"],
++        "phone_payable": proof["payable"],
++        "phone_verification_warning": (
++            "The saved phone number has not been verified."
++            if proof["status"] == "unverified"
++            else ""
++        ),
+     }
+ 
+ 
+@@ -1526,6 +1541,14 @@ def mark_paid_externally(payout_ids, reference, admin, *, now=None) -> dict:
+                 code="payout_not_found",
+             )
+         blockers: list[str] = []
++        # An external transfer is still money movement. Do not let the admin
++        # shortcut bypass the same dispute/hold and job-state gates as B2C or
++        # the manual release service.
++        for job in jobs.values():
++            if job.payout_hold or auto_payouts.dispute_open(job):
++                blockers.append(f"Job {job.managed_reference or job.id} has an open dispute or payout hold.")
++            if str(job.status) not in {ManagedJobStatus.READY, ManagedJobStatus.COMPLETED}:
++                blockers.append(f"Job {job.managed_reference or job.id} is not ready or completed.")
+         for row in rows:
+             if row.status == P.STATUS_PROCESSING:
+                 blockers.append(f"Payout #{row.id} is processing through B2C.")
+diff --git a/jobs/payout_services.py b/jobs/payout_services.py
+index e220544..f16fa7f 100644
+--- a/jobs/payout_services.py
++++ b/jobs/payout_services.py
+@@ -180,11 +180,11 @@ def release_managed_job_payouts(*, managed_job: ManagedJob, released_by) -> dict
+         .select_related("broker", "assigned_shop", "assigned_shop__owner", "source_quote")
+         .get(pk=managed_job.pk)
+     )
+-    if (
+-        managed_job.payout_hold
+-        or managed_job.dispute_open
+-        or str(managed_job.status) == ManagedJobStatus.DISPUTED
+-    ):
++    # Use the same dispute predicate as automatic payouts: exception_status can
++    # carry a dispute even when a legacy row has not updated dispute_open.
++    from jobs.auto_payouts import dispute_open
++
++    if managed_job.payout_hold or dispute_open(managed_job):
+         raise ValidationError("Payout is on hold for this job.")
+     if str(managed_job.status) not in RELEASE_ALLOWED_JOB_STATUSES:
+         raise ValidationError("Payout can only be released after the job is ready or completed.")
+diff --git a/jobs/payout_views.py b/jobs/payout_views.py
+index 72d84f4..7fe211b 100644
+--- a/jobs/payout_views.py
++++ b/jobs/payout_views.py
+@@ -13,6 +13,7 @@ from __future__ import annotations
+ 
+ import logging
+ 
++from django.conf import settings
+ from django.db.models import Q
+ from django.shortcuts import get_object_or_404
+ from rest_framework import status
+@@ -23,6 +24,8 @@ from rest_framework.views import APIView
+ from api.admin_audit import admin_audit_history, record_admin_audit
+ from api.admin_pagination import paginate_rows
+ from api.permissions import IsSuperUser
++from accounts.services import phone_verification as phone_service
++from clients.services.messaging import stub_messaging_allowed
+ from jobs import auto_payouts, payout_run_services
+ from jobs.models import ManagedJob, ManagedJobPayout, PayoutRun
+ from payments.callback_security import reject_unverified_callback
+@@ -371,4 +374,37 @@ class MyPayoutsView(APIView):
+             .order_by("-created_at", "-id")
+         )
+         rows = [auto_payouts.payout_row(payout, admin=False) for payout in qs[:200]]
+-        return Response({"count": len(rows), "results": rows})
++        phone = phone_service.profile_phone_status(request.user)
++        phone_state = "verified" if phone["verified"] else ("unverified" if phone["normalized"] else "missing")
++        provider = str(getattr(settings, "MESSAGE_PROVIDER", "stub") or "stub").strip().lower()
++        local_fake = provider in {"stub", "local"} and stub_messaging_allowed()
++        real_provider = provider == "africastalking"
++        sms_mode = (
++            "local_fake"
++            if local_fake
++            else "provider"
++            if real_provider and phone_service.otp_enabled()
++            else "paused"
++        )
++        return Response(
++            {
++                "count": len(rows),
++                "results": rows,
++                "account_phone": {
++                    "status": phone_state,
++                    "masked": phone["masked"],
++                    "verified": phone["verified"],
++                    "next_action": (
++                        "No phone action needed."
++                        if phone_state == "verified"
++                        else "Verify this number in Settings."
++                        if phone_state == "unverified"
++                        else "Add a phone number in Settings, then verify it."
++                    ),
++                },
++                "sms_mode": sms_mode,
++                "phone_otp_enabled": phone_service.otp_enabled(),
++                "automatic_disbursement_available": auto_payouts.automatic_disbursement_available(),
++                "payout_require_verified_phone": auto_payouts.require_verified_phone(),
++            }
++        )
+diff --git a/jobs/test_money_phone_regressions.py b/jobs/test_money_phone_regressions.py
+new file mode 100644
+index 0000000..6123d4a
+--- /dev/null
++++ b/jobs/test_money_phone_regressions.py
+@@ -0,0 +1,204 @@
++"""Regression coverage for the completed-job -> money trace.
++
++All provider calls are fakes. These tests pin the recipient-facing projection as
++well as the money safety behavior: proof of a phone, failed payouts, disputes,
++and replayed payout runs never get collapsed into a misleading "paid" state.
++"""
++from __future__ import annotations
++
++from django.core.exceptions import ValidationError
++from django.test import override_settings
++
++from accounts.models import UserProfile
++from jobs import auto_payouts, payout_run_services
++from jobs.payout_services import release_managed_job_payouts
++from jobs.choices import ManagedJobExceptionStatus, ManagedJobStatus
++from jobs.models import ManagedJob, ManagedJobPayout as P, PayoutRun
++from jobs.test_auto_payouts import AutoPayoutBase, FakeB2C, ON as AUTO_ON
++from jobs.test_payout_run import PayoutRunBase, FakeB2C as RunFakeB2C, ON as RUN_ON, run_result_body
++from payments.b2c import B2CNotSent
++
++
++class MoneyProjectionRegressionTests(AutoPayoutBase):
++    @AUTO_ON
++    @override_settings(PAYOUT_REQUIRE_VERIFIED_PHONE=True)
++    def test_unverified_phone_is_visible_and_verification_clears_the_gate(self):
++        UserProfile.objects.filter(user=self.manager).update(phone_verified_at=None)
++        auto_payouts.prepare_job_payouts(self.job.pk)
++        row = self.payouts()["manager"]
++        self.assertEqual(row.waiting_reason, auto_payouts.WAIT_PHONE_UNVERIFIED)
++
++        response = self.as_admin(self.manager).get("/api/payouts/mine/")
++        self.assertEqual(response.status_code, 200, response.content)
++        projected = response.json()["results"][0]
++        self.assertEqual(projected["amount"], "240.00")
++        self.assertEqual(projected["phone_status"], "unverified")
++        self.assertFalse(projected["phone_verified"])
++        self.assertFalse(projected["phone_payable"])
++        self.assertEqual(projected["next_action_code"], "verify_phone")
++        self.assertIn(auto_payouts.WAIT_PHONE_UNVERIFIED, projected["blocker_codes"])
++
++        self.verify_phone(self.manager, "254711000001")
++        auto_payouts.prepare_job_payouts(self.job.pk)
++        projected = self.as_admin(self.manager).get("/api/payouts/mine/").json()["results"][0]
++        self.assertEqual(projected["phone_status"], "verified")
++        self.assertTrue(projected["phone_verified"])
++        self.assertNotIn(auto_payouts.WAIT_PHONE_UNVERIFIED, projected["blocker_codes"])
++
++    @AUTO_ON
++    def test_missing_phone_is_not_treated_as_a_verified_number(self):
++        UserProfile.objects.filter(user=self.manager).update(
++            phone="", phone_normalized="", phone_verified_at=None
++        )
++        auto_payouts.prepare_job_payouts(self.job.pk)
++        response = self.as_admin(self.manager).get("/api/payouts/mine/")
++        self.assertEqual(response.status_code, 200, response.content)
++        projected = response.json()["results"][0]
++        self.assertEqual(projected["phone_status"], "missing")
++        self.assertFalse(projected["phone_verified"])
++        self.assertEqual(projected["next_action_code"], "verify_phone")
++        self.assertIn(auto_payouts.WAIT_PHONE_MISSING, projected["blocker_codes"])
++        self.assertNotIn("254711000001", response.content.decode())
++
++    @AUTO_ON
++    def test_dispute_opened_after_prepare_blocks_send_and_explains_next_action(self):
++        rows = auto_payouts.prepare_job_payouts(self.job.pk)
++        ManagedJob.objects.filter(pk=self.job.pk).update(
++            status=ManagedJobStatus.DISPUTED,
++            dispute_open=True,
++            exception_status=ManagedJobExceptionStatus.DISPUTE_OPEN,
++        )
++        fake = FakeB2C()
++        for row in rows:
++            self.assertEqual(auto_payouts.send_payout(row.pk, client=fake), "waiting")
++        self.assertEqual(fake.calls, [])
++
++        response = self.as_admin(self.manager).get("/api/payouts/mine/")
++        projected = response.json()["results"][0]
++        self.assertEqual(projected["amount"], "240.00")
++        self.assertTrue(projected["dispute_open"])
++        self.assertEqual(projected["state_label"], "Held for dispute")
++        self.assertEqual(projected["next_action_code"], "resolve_hold")
++        self.assertIn(auto_payouts.WAIT_DISPUTE_OPEN, projected["blocker_codes"])
++        self.assertFalse(P.objects.filter(managed_job=self.job, status=P.STATUS_RELEASED).exists())
++
++    @AUTO_ON
++    def test_dispute_label_uses_job_state_for_a_legacy_waiting_reason(self):
++        auto_payouts.prepare_job_payouts(self.job.pk)
++        ManagedJob.objects.filter(pk=self.job.pk).update(
++            status=ManagedJobStatus.DISPUTED,
++            dispute_open=True,
++            exception_status=ManagedJobExceptionStatus.DISPUTE_OPEN,
++        )
++        P.objects.filter(managed_job=self.job).update(
++            waiting_reason=auto_payouts.WAIT_JOB_NOT_COMPLETED,
++        )
++        projected = self.as_admin(self.manager).get("/api/payouts/mine/").json()["results"][0]
++        self.assertEqual(projected["state_label"], "Held for dispute")
++        self.assertEqual(projected["next_action_code"], "resolve_hold")
++
++    @AUTO_ON
++    def test_manual_release_also_honours_exception_status_dispute(self):
++        ManagedJob.objects.filter(pk=self.job.pk).update(
++            exception_status=ManagedJobExceptionStatus.DISPUTE_OPEN,
++        )
++        with self.assertRaises(ValidationError):
++            release_managed_job_payouts(managed_job=self.job, released_by=self.admin)
++        self.assertFalse(P.objects.filter(managed_job=self.job, status=P.STATUS_RELEASED).exists())
++
++    @AUTO_ON
++    def test_failed_payout_is_not_paid_and_retry_reuses_one_row(self):
++        fake, _summary = self.run_payouts(FakeB2C(B2CNotSent("provider unavailable")))
++        self.assertEqual(len(fake.calls), 2)
++        row = self.payouts()["manager"]
++        self.assertEqual(row.status, P.STATUS_FAILED)
++        self.assertIsNone(row.released_at)
++
++        own = self.as_admin(self.manager).get("/api/payouts/mine/").json()["results"][0]
++        self.assertEqual(own["status"], P.STATUS_FAILED)
++        self.assertEqual(own["amount"], "240.00")
++        self.assertEqual(own["next_action_code"], "contact_support")
++        self.assertIsNone(own["released_at"])
++        admin = self.as_admin().get(f"/api/admin/payouts/{row.pk}/").json()
++        self.assertTrue(admin["can_retry"])
++        self.assertIn("provider unavailable", admin["failure_reason"])
++
++        retry = self.as_admin().post(
++            f"/api/admin/payouts/{row.pk}/retry/", {"reason": "Provider is available again"}, format="json"
++        )
++        self.assertEqual(retry.status_code, 200, retry.content)
++        good_fake, _ = self.run_payouts()
++        self.assertIn("manager", [call["occasion"] for call in good_fake.calls])
++        self.assertEqual(
++            P.objects.filter(managed_job=self.job, recipient_role=P.RECIPIENT_ROLE_MANAGER).count(), 1
++        )
++        self.assertEqual(self.payouts()["manager"].status, P.STATUS_PROCESSING)
++
++
++class DuplicatePayoutRunRegressionTests(PayoutRunBase):
++    @RUN_ON
++    def test_replay_after_release_never_sends_a_second_b2c(self):
++        job = self.make_job(manager=self.manager1, printer=self.printer1, tag="replay-released")
++        rows = self.prepare(job)
++        shop_row = next(row for row in rows if row.recipient_role == P.RECIPIENT_ROLE_SHOP)
++        first_fake = RunFakeB2C()
++        first = self.execute(payout_ids=[shop_row.id], client=first_fake, token="replay-released-token")
++        self.assertEqual(len(first_fake.calls), 1)
++        run = PayoutRun.objects.get(pk=first["outcomes"][0]["run_id"])
++        self.assertEqual(auto_payouts.process_b2c_callback(run_result_body(run, receipt="ONCERELEASE")), "released")
++        shop_row.refresh_from_db()
++        self.assertEqual(shop_row.status, P.STATUS_RELEASED)
++
++        second_fake = RunFakeB2C()
++        replay = self.execute(payout_ids=[shop_row.id], client=second_fake, token="replay-released-token")
++        self.assertTrue(replay["replayed"])
++        self.assertEqual(second_fake.calls, [])
++        self.assertEqual(len(first_fake.calls), 1)
++        self.assertEqual(PayoutRun.objects.count(), 1)
++        self.assertEqual(P.objects.filter(managed_job=job, recipient_role=P.RECIPIENT_ROLE_SHOP).count(), 1)
++
++    @RUN_ON
++    def test_external_mark_cannot_bypass_an_open_dispute(self):
++        job = self.make_job(manager=self.manager1, printer=self.printer1, tag="external-dispute")
++        rows = self.prepare(job)
++        ManagedJob.objects.filter(pk=job.pk).update(
++            dispute_open=True,
++            exception_status=ManagedJobExceptionStatus.DISPUTE_OPEN,
++        )
++        with self.assertRaises(payout_run_services.PayoutRunError) as caught:
++            payout_run_services.mark_paid_externally([rows[0].id], "EXT-DISPUTE", self.admin)
++        self.assertEqual(caught.exception.code_name, "payout_not_releasable")
++        self.assertIn("dispute", str(caught.exception).lower())
++        for row in P.objects.filter(managed_job=job):
++            self.assertEqual(row.status, P.STATUS_PENDING)
++            self.assertIsNone(row.released_at)
++
++    @RUN_ON
++    def test_failed_run_replay_cannot_become_a_success_without_a_new_run(self):
++        job = self.make_job(manager=self.manager1, printer=self.printer1, tag="replay-failed")
++        rows = self.prepare(job)
++        shop_row = next(row for row in rows if row.recipient_role == P.RECIPIENT_ROLE_SHOP)
++        failing = RunFakeB2C(behaviour=B2CNotSent("definite provider rejection"))
++        first = self.execute(payout_ids=[shop_row.id], client=failing, token="replay-failed-token")
++        run = PayoutRun.objects.get(pk=first["outcomes"][0]["run_id"])
++        self.assertEqual(run.status, PayoutRun.STATUS_FAILED)
++
++        retry_fake = RunFakeB2C()
++        replay = self.execute(payout_ids=[shop_row.id], client=retry_fake, token="replay-failed-token")
++        self.assertTrue(replay["replayed"])
++        self.assertEqual(retry_fake.calls, [])
++        run.refresh_from_db()
++        shop_row.refresh_from_db()
++        self.assertEqual(run.status, PayoutRun.STATUS_FAILED)
++        self.assertEqual(shop_row.status, P.STATUS_FAILED)
++        self.assertIsNone(shop_row.released_at)
++
++        # A deliberate new token is the only way to retry; it still creates one
++        # payout row and does not mark the money paid before a result callback.
++        new_run = self.execute(payout_ids=[shop_row.id], client=retry_fake, token="deliberate-retry-token")
++        self.assertEqual(len(retry_fake.calls), 1)
++        self.assertEqual(new_run["outcomes"][0]["status"], "processing")
++        self.assertEqual(P.objects.filter(managed_job=job, recipient_role=P.RECIPIENT_ROLE_SHOP).count(), 1)
++        shop_row.refresh_from_db()
++        self.assertEqual(shop_row.status, P.STATUS_PROCESSING)
++        self.assertIsNone(shop_row.released_at)
+diff --git a/tests/test_email_delivery.py b/tests/test_email_delivery.py
+index 3e194a7..f54e842 100644
+--- a/tests/test_email_delivery.py
++++ b/tests/test_email_delivery.py
+@@ -170,7 +170,7 @@ class TestEmailDeliveryBehavior(TestCase):
+         email = f"delivery-{uuid.uuid4().hex[:8]}@test.com"
+         response = APIClient().post(
+             "/api/auth/register/",
+-            {"email": email, "password": "Pass12345", "name": "Delivery Test", "role": "client"},
++            {"email": email, "password": "Pass12345", "name": "Delivery Test", "role": "client", "phone": "0712345678"},
+             format="json",
+         )
+         assert response.status_code == 201
+diff --git a/tests/test_law_9_buyer_only_actions.py b/tests/test_law_9_buyer_only_actions.py
+index 031e9c2..4884b70 100644
+--- a/tests/test_law_9_buyer_only_actions.py
++++ b/tests/test_law_9_buyer_only_actions.py
+@@ -444,6 +444,7 @@ class GuestSignupClearingTests(TestCase):
+             {
+                 "email": "law9-signup-partner@test.ke",
+                 "password": "pass12345",
++                "phone": "0712345678",
+                 "guest_session_key": "law9-signup-partner",
+             },
+             format="json",
+@@ -462,6 +463,7 @@ class GuestSignupClearingTests(TestCase):
+             {
+                 "email": "law9-signup-printer@test.ke",
+                 "password": "pass12345",
++                "phone": "0712345678",
+                 "guest_session_key": "law9-signup-printer",
+             },
+             format="json",
+@@ -480,6 +482,7 @@ class GuestSignupClearingTests(TestCase):
+             {
+                 "email": "law9-signup-client@test.ke",
+                 "password": "pass12345",
++                "phone": "0712345678",
+                 "guest_session_key": "law9-signup-client",
+             },
+             format="json",
+diff --git a/tests/test_phase1_quote_handoff.py b/tests/test_phase1_quote_handoff.py
+index 4d41120..b2b31dd 100644
+--- a/tests/test_phase1_quote_handoff.py
++++ b/tests/test_phase1_quote_handoff.py
+@@ -242,6 +242,7 @@ class GuestDraftClaimTestCase(TestCase):
+             "password": "pass12345",
+             "name": "Claimed User",
+             "role": "client",
++            "phone": "0712345678",
+             "session_key": "claim-me",
+             "guest_draft_id": guest.id,
+         }, format="json")
+diff --git a/tests/test_step10_frontend_api_surface.py b/tests/test_step10_frontend_api_surface.py
+index 5b447bf..aa8c1e0 100644
+--- a/tests/test_step10_frontend_api_surface.py
++++ b/tests/test_step10_frontend_api_surface.py
+@@ -58,6 +58,7 @@ class Step10FrontendApiSurfaceTestCase(TestCase):
+                 "password": "pass12345",
+                 "name": "Step 10 Client",
+                 "role": "client",
++                "phone": "0712345678",
+                 "session_key": "step10-session",
+                 "guest_draft_id": guest_draft.id,
+             },

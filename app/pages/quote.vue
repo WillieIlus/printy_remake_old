@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // The calculator has its own header and paper background, taken from the design.
 const auth = useAuth()
+const route = useRoute()
 </script>
 <template>
   <div class="desk">
@@ -12,7 +13,7 @@ const auth = useAuth()
           <NuxtLink to="/track" class="link">Track a job</NuxtLink>
           <ClientOnly>
             <NuxtLink v-if="auth.user.value" :to="auth.home.value" class="btn btn-secondary">My workspace</NuxtLink>
-            <NuxtLink v-else :to="{ path: '/auth/sign-in', query: { next: '/quote' } }" class="btn btn-secondary">Sign in</NuxtLink>
+            <NuxtLink v-else :to="{ path: '/auth/sign-in', query: { next: route.fullPath } }" class="btn btn-secondary">Sign in</NuxtLink>
           </ClientOnly>
         </div>
       </header>

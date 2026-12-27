@@ -1,0 +1,60 @@
+diff --git a/api/workflow_views.py b/api/workflow_views.py
+--- a/api/workflow_views.py
++++ b/api/workflow_views.py
+@@ -1,9 +1,12 @@
+ import logging
+ import os
+ import random
++import time
++import uuid
+ from decimal import Decimal
+ 
+ from django.conf import settings
++from django.core.cache import cache
+ from django.core.exceptions import ValidationError
+ from django.http import FileResponse
+ from django.db import OperationalError, ProgrammingError, transaction
+@@ -1682,6 +1685,32 @@
+     permission_classes = [IsAuthenticated, IsBuyerActor]
+ 
+     def post(self, request):
++        draft_id = request.data.get("draft_id")
++        if not draft_id:
++            return self._submit(request)
++
++        # A database row lock alone is not enough on SQLite (and a shared cache
++        # may not be available everywhere). Serialize submissions for one draft
++        # in the cache as well, so a double click or a retried request returns
++        # the existing quote instead of racing the first insert.
++        lock_key = f"printy:intake-submit:{request.user.pk}:{draft_id}"
++        token = uuid.uuid4().hex
++        deadline = time.monotonic() + 30
++        while not cache.add(lock_key, token, timeout=60):
++            if time.monotonic() >= deadline:
++                return Response(
++                    {"detail": "This quote is already being submitted. Please try again in a moment."},
++                    status=status.HTTP_503_SERVICE_UNAVAILABLE,
++                )
++            time.sleep(0.05)
++        try:
++            return self._submit(request)
++        finally:
++            if cache.get(lock_key) == token:
++                cache.delete(lock_key)
++
++    @transaction.atomic
++    def _submit(self, request):
+         if not is_client(request.user):
+             return Response({"detail": "Only client accounts can submit intake requests."}, status=status.HTTP_403_FORBIDDEN)
+         serializer = IntakeSubmitSerializer(data=request.data)
+@@ -1690,7 +1719,9 @@
+ 
+         draft_id = validated.get("draft_id")
+         if draft_id:
+-            draft = get_object_or_404(CalculatorDraft, pk=draft_id, user=request.user)
++            # Serialize retries of the same draft. The second request waits for
++            # the first transaction, then takes the existing-intake branch.
++            draft = get_object_or_404(CalculatorDraft.objects.select_for_update(), pk=draft_id, user=request.user)
+         else:
+             draft = save_calculator_draft(
+                 user=request.user,

@@ -1,13 +1,25 @@
 <script setup lang="ts">
-// The chat on a quote page. It uses the quote the page loaded, and the page reloads it on news.
+import { mergeQuoteMessage, type Chat } from '~/composables/useChats'
+
+// The chat on a quote page. Keep a local projection so a read response can
+// update its timestamps without mutating the page's quote prop.
 const props = defineProps<{ quote: any; role: 'buyer' | 'manager' }>()
 const emit = defineEmits<{ sent: [] }>()
-const chat = computed(() => quoteChat(props.role, props.quote))
+const chat = ref<Chat>(quoteChat(props.role, props.quote))
+watch(() => props.quote, (quote) => {
+  chat.value = quoteChat(props.role, quote)
+  void markChatRead(chat.value, props.role)
+}, { immediate: true })
 const { busy, run } = useAction()
 onMounted(loadContacts)
-watch(chat, c => markChatRead(c), { immediate: true })
-async function send(body: string, done: () => void) {
-  if (await run(() => sendChat(props.role, chat.value, body))) { done(); emit('sent') }
+async function send(body: string, done: () => void, fail: () => void) {
+  const result = await run(() => sendChat(props.role, chat.value, body))
+  if (!result) { fail(); return }
+  // The reply endpoint returns the persisted message. Put it in the authorized
+  // projection before ChatThread removes its negative-id optimistic row.
+  mergeQuoteMessage(chat.value, props.role, result)
+  done()
+  emit('sent')
 }
 </script>
 <template>

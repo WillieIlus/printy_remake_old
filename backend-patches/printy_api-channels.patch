@@ -1,0 +1,1929 @@
+diff --git a/.env.example b/.env.example
+index 621633c..247faf5 100644
+--- a/.env.example
++++ b/.env.example
+@@ -47,7 +47,8 @@ DB_PORT=5432
+ # --- Cache (Redis) ---
+ # REQUIRED when DEBUG=false (audit #10b): every throttle counter (login, OTP,
+ # guest uploads, tracking lookups...) and the Daraja OAuth token live here and
+-# must be shared by all gunicorn workers. Startup fails without it.
++# must be shared by all ASGI workers. The Django Channels Redis channel layer
++# uses this same URL for per-user invalidation groups. Startup fails without it.
+ REDIS_URL=redis://127.0.0.1:6379/1
+ 
+ # --- Email / SMTP ---
+diff --git a/api/chat_views.py b/api/chat_views.py
+index 4938145..fbf0bf1 100644
+--- a/api/chat_views.py
++++ b/api/chat_views.py
+@@ -121,4 +121,4 @@ class QuoteMessagesReadView(APIView):
+     permission_classes = [IsAuthenticated]
+ 
+     def post(self, request, pk):
+-        return Response({"marked_read": mark_messages_read(quote_messages_to(request.user, [pk]))})
++        return Response({"marked_read": mark_messages_read(quote_messages_to(request.user, [pk]), request.user)})
+diff --git a/api/quote_serializers.py b/api/quote_serializers.py
+index 241f258..c8e541b 100644
+--- a/api/quote_serializers.py
++++ b/api/quote_serializers.py
+@@ -356,6 +356,7 @@ class QuoteRequestAttachmentUploadSerializer(serializers.ModelSerializer):
+ 
+ 
+ class QuoteRequestMessageSerializer(serializers.ModelSerializer):
++    seen_at = serializers.DateTimeField(source="read_at", read_only=True)
+     sender_name = serializers.SerializerMethodField()
+ 
+     class Meta:
+@@ -369,6 +370,10 @@ class QuoteRequestMessageSerializer(serializers.ModelSerializer):
+             "metadata",
+             "quote",
+             "created_at",
++            "sent_at",
++            "delivered_at",
++            "read_at",
++            "seen_at",
+             "updated_at",
+         ]
+ 
+@@ -416,6 +421,7 @@ class QuoteRequestMessageSerializer(serializers.ModelSerializer):
+ 
+ 
+ class QuoteInboxMessageSerializer(serializers.ModelSerializer):
++    seen_at = serializers.DateTimeField(source="read_at", read_only=True)
+     quote_request_id = serializers.IntegerField(read_only=True)
+     quote_response_id = serializers.IntegerField(source="quote_id", read_only=True)
+     shop_name = serializers.SerializerMethodField()
+@@ -439,6 +445,8 @@ class QuoteInboxMessageSerializer(serializers.ModelSerializer):
+             "shop_name",
+             "client_name",
+             "read_at",
++            "delivered_at",
++            "seen_at",
+             "created_at",
+             "sent_at",
+             "email_status",
+diff --git a/api/quote_views.py b/api/quote_views.py
+index 63902b8..1fd770a 100644
+--- a/api/quote_views.py
++++ b/api/quote_views.py
+@@ -1229,13 +1229,18 @@ class ClientMessageInboxViewSet(viewsets.ViewSet):
+     def list(self, request):
+         queryset = self._base_queryset(request).filter(
+             direction=QuoteRequestMessage.Direction.INBOUND,
++            recipient=request.user,
+         ).order_by("-sent_at", "-created_at", "-id")
++        from quotes.messaging import mark_messages_delivered
++
++        mark_messages_delivered(queryset, request.user)
+         return Response(QuoteInboxMessageSerializer(queryset, many=True, context={"request": request}).data)
+ 
+     @action(detail=False, methods=["get"], url_path="outbox")
+     def outbox(self, request):
+         queryset = self._base_queryset(request).filter(
+             direction=QuoteRequestMessage.Direction.OUTBOUND,
++            sender=request.user,
+         ).order_by("-sent_at", "-created_at", "-id")
+         return Response(QuoteInboxMessageSerializer(queryset, many=True, context={"request": request}).data)
+ 
+@@ -1243,20 +1248,25 @@ class ClientMessageInboxViewSet(viewsets.ViewSet):
+     def unread_count(self, request):
+         count = self._base_queryset(request).filter(
+             direction=QuoteRequestMessage.Direction.INBOUND,
++            recipient=request.user,
+             read_at__isnull=True,
+         ).count()
+         return Response({"unread_count": count})
+ 
+     @action(detail=True, methods=["post"], url_path="read")
+     def read(self, request, pk=None):
+-        message = get_object_or_404(self._base_queryset(request), pk=pk)
+-        mark_message_read(message)
++        message = get_object_or_404(self._base_queryset(request).filter(recipient=request.user), pk=pk)
++        mark_message_read(message, request.user)
+         return Response(QuoteInboxMessageSerializer(message, context={"request": request}).data)
+ 
+     @action(detail=False, methods=["post"], url_path="mark-all-read")
+     def mark_all_read(self, request):
+         updated = mark_messages_read(
+-            self._base_queryset(request).filter(direction=QuoteRequestMessage.Direction.INBOUND)
++            self._base_queryset(request).filter(
++                direction=QuoteRequestMessage.Direction.INBOUND,
++                recipient=request.user,
++            ),
++            request.user,
+         )
+         return Response({"marked_read": updated})
+ 
+@@ -1280,13 +1290,18 @@ class ShopMessageInboxViewSet(viewsets.ViewSet):
+     def list(self, request):
+         queryset = self._base_queryset(request).filter(
+             direction=QuoteRequestMessage.Direction.INBOUND,
++            recipient=request.user,
+         ).order_by("-sent_at", "-created_at", "-id")
++        from quotes.messaging import mark_messages_delivered
++
++        mark_messages_delivered(queryset, request.user)
+         return Response(QuoteInboxMessageSerializer(queryset, many=True, context={"request": request}).data)
+ 
+     @action(detail=False, methods=["get"], url_path="outbox")
+     def outbox(self, request):
+         queryset = self._base_queryset(request).filter(
+             direction=QuoteRequestMessage.Direction.OUTBOUND,
++            sender=request.user,
+         ).order_by("-sent_at", "-created_at", "-id")
+         return Response(QuoteInboxMessageSerializer(queryset, many=True, context={"request": request}).data)
+ 
+@@ -1294,19 +1309,24 @@ class ShopMessageInboxViewSet(viewsets.ViewSet):
+     def unread_count(self, request):
+         count = self._base_queryset(request).filter(
+             direction=QuoteRequestMessage.Direction.INBOUND,
++            recipient=request.user,
+             read_at__isnull=True,
+         ).count()
+         return Response({"unread_count": count})
+ 
+     @action(detail=True, methods=["post"], url_path="read")
+     def read(self, request, pk=None):
+-        message = get_object_or_404(self._base_queryset(request), pk=pk)
+-        mark_message_read(message)
++        message = get_object_or_404(self._base_queryset(request).filter(recipient=request.user), pk=pk)
++        mark_message_read(message, request.user)
+         return Response(QuoteInboxMessageSerializer(message, context={"request": request}).data)
+ 
+     @action(detail=False, methods=["post"], url_path="mark-all-read")
+     def mark_all_read(self, request):
+         updated = mark_messages_read(
+-            self._base_queryset(request).filter(direction=QuoteRequestMessage.Direction.INBOUND)
++            self._base_queryset(request).filter(
++                direction=QuoteRequestMessage.Direction.INBOUND,
++                recipient=request.user,
++            ),
++            request.user,
+         )
+         return Response({"marked_read": updated})
+diff --git a/api/realtime_views.py b/api/realtime_views.py
+index 793efdc..a4098bc 100644
+--- a/api/realtime_views.py
++++ b/api/realtime_views.py
+@@ -192,6 +192,44 @@ def _boolean(value) -> bool:
+     return bool(value)
+ 
+ 
++def emit_typing(*, user, chat_key: str, typing: bool):
++    """Authorize and publish one short-lived typing indicator.
++
++    The caller supplies the authenticated user; a socket never supplies a
++    sender id or recipient group.  The same function backs the legacy HTTP
++    endpoint and the Channels consumer, so their privacy rules cannot diverge.
++    """
++    chat_key = str(chat_key or "").strip()
++    recipients = typing_recipients(chat_key, user)
++    if recipients is None:
++        return None
++    touch(user)
++    expires_at = timezone.now() + timedelta(seconds=5)
++    state_key = f"realtime:typing:{chat_key}:{user.pk}"
++    if typing:
++        cache.set(state_key, expires_at.isoformat(), timeout=6)
++        # A keystroke burst is one indicator, not one event per character.
++        if not cache.add(f"{state_key}:event", 1, timeout=2):
++            return {"typing": True, "expires_at": expires_at.isoformat(), "published": False}
++    else:
++        cache.delete(state_key)
++        cache.delete(f"{state_key}:event")
++    payload = {
++        "chat_key": chat_key,
++        "sender_id": user.pk,
++        "typing": bool(typing),
++        "expires_at": expires_at.isoformat(),
++    }
++    realtime.publish_to_users(
++        [person.pk for person in recipients if person is not None and person.pk != user.pk],
++        "typing",
++        payload,
++        idempotency_key=f"typing:{chat_key}:{user.pk}:{bool(typing)}:{expires_at.isoformat()}",
++        channels=True,
++    )
++    return {**payload, "published": True}
++
++
+ class MeTypingView(APIView):
+     permission_classes = [IsAuthenticated]
+     throttle_classes = [RealtimeTypingThrottle]
+@@ -199,32 +237,10 @@ class MeTypingView(APIView):
+     def post(self, request):
+         chat_key = str(request.data.get("chat_key") or "").strip()
+         typing = _boolean(request.data.get("typing", request.data.get("is_typing", False)))
+-        recipients = typing_recipients(chat_key, request.user)
+-        if recipients is None:
++        result = emit_typing(user=request.user, chat_key=chat_key, typing=typing)
++        if result is None:
+             return Response({"detail": "Conversation not found."}, status=status.HTTP_404_NOT_FOUND)
+-        touch(request.user)
+-        expires_at = timezone.now() + timedelta(seconds=5)
+-        state_key = f"realtime:typing:{chat_key}:{request.user.pk}"
+-        if typing:
+-            cache.set(state_key, expires_at.isoformat(), timeout=6)
+-            # A keystroke burst is one indicator, not one event per character.
+-            if not cache.add(f"{state_key}:event", 1, timeout=2):
+-                return Response({"typing": True, "expires_at": expires_at.isoformat()})
+-        else:
+-            cache.delete(state_key)
+-            cache.delete(f"{state_key}:event")
+-        realtime.publish_to_users(
+-            [person.pk for person in recipients],
+-            "typing",
+-            {
+-                "chat_key": chat_key,
+-                "sender_id": request.user.pk,
+-                "typing": typing,
+-                "expires_at": expires_at.isoformat(),
+-            },
+-            idempotency_key=f"typing:{chat_key}:{request.user.pk}:{typing}:{expires_at.isoformat()}",
+-        )
+-        return Response({"typing": typing, "expires_at": expires_at.isoformat()})
+-
+-
+-__all__ = ["MeEventsView", "MeTypingView", "RealtimeTypingThrottle", "typing_recipients"]
++        return Response({"typing": typing, "expires_at": result["expires_at"]})
++
++
++__all__ = ["MeEventsView", "MeTypingView", "RealtimeTypingThrottle", "emit_typing", "typing_recipients"]
+diff --git a/api/workflow_serializers.py b/api/workflow_serializers.py
+index 2b9209a..ad0a4f5 100644
+--- a/api/workflow_serializers.py
++++ b/api/workflow_serializers.py
+@@ -1736,6 +1736,13 @@ class QuoteResponseReadSerializer(serializers.ModelSerializer):
+             messages = QuoteRequestMessage.objects.filter(quote_request=quote_request, quote__isnull=False).exclude(
+                 quote__status=QuoteOfferStatus.PENDING
+             )
++        # The quote detail is an authorized recipient projection.  A recipient
++        # retrieving it is a real delivery event; socket/presence events are not.
++        from quotes.messaging import mark_messages_delivered
++
++        viewer = getattr(self.context.get("request"), "user", None)
++        if viewer is not None:
++            mark_messages_delivered(messages, viewer)
+         messages = messages.select_related("sender").order_by("created_at", "id")
+         return QuoteConversationMessageSerializer(
+             messages, many=True, context=self.context
+@@ -1743,6 +1750,7 @@ class QuoteResponseReadSerializer(serializers.ModelSerializer):
+ 
+ 
+ class QuoteConversationMessageSerializer(serializers.ModelSerializer):
++    seen_at = serializers.DateTimeField(source="read_at", read_only=True)
+     request_id = serializers.IntegerField(source="quote_request_id", read_only=True)
+     response_id = serializers.IntegerField(source="quote_id", read_only=True)
+     sender_name = serializers.SerializerMethodField()
+@@ -1775,6 +1783,9 @@ class QuoteConversationMessageSerializer(serializers.ModelSerializer):
+             "proposed_finishing",
+             "is_read",
+             "read_at",
++            "seen_at",
++            "sent_at",
++            "delivered_at",
+             "created_at",
+             "updated_at",
+         ]
+diff --git a/common/realtime.py b/common/realtime.py
+index 4c4cab5..06b1439 100644
+--- a/common/realtime.py
++++ b/common/realtime.py
+@@ -11,6 +11,7 @@ import hashlib
+ import json
+ import logging
+ import uuid
++from copy import deepcopy
+ from collections import defaultdict
+ from collections.abc import Iterable
+ from typing import Any
+@@ -180,14 +181,43 @@ def publish_to_users(
+     payload: dict[str, Any],
+     *,
+     idempotency_key: str = "",
++    channels: bool = True,
+ ) -> dict[str, Any] | None:
++    """Publish legacy SSE and schedule its Channels invalidation.
++
++    The Channels delivery is registered with ``transaction.on_commit`` here so
++    callers inside an atomic block cannot expose an event for a rolled-back
++    write. Existing notification/message/read helpers already use this path.
++    Legacy typing callers opt out because typing is not an invalidation event.
++    """
+     ids = [int(user_id) for user_id in user_ids if user_id]
+-    return publish_envelope(
++    envelope = publish_envelope(
+         event_type=event_type,
+         payload=payload,
+         user_ids=ids,
+         idempotency_key=idempotency_key,
+     )
++    if channels and ids:
++        from common.realtime_channels import publish_channels_to_users
++
++        # Do not use the legacy SSE idempotency marker as the Channels
++        # delivery gate. If a transaction rolls back after that marker was
++        # written, a later retry must still be able to emit its socket event.
++        # A stable id makes retries harmless to the browser's dedupe cache.
++        channel_id = (
++            f"channels-{hashlib.sha256(idempotency_key.encode('utf-8')).hexdigest()}"
++            if idempotency_key else _event_id()
++        )
++        channel_envelope = {
++            "id": channel_id,
++            "type": event_type,
++            "data": deepcopy(payload),
++            "created_at": timezone.now().isoformat(),
++        }
++        transaction.on_commit(
++            lambda: publish_channels_to_users(ids, channel_envelope), robust=True,
++        )
++    return envelope
+ 
+ 
+ def publish_presence_changed() -> dict[str, Any] | None:
+@@ -196,11 +226,18 @@ def publish_presence_changed() -> dict[str, Any] | None:
+     The event deliberately contains no user id or presence value; it is only a
+     generic invalidation signal and does not expose who came online or offline.
+     """
+-    return publish_envelope(
++    envelope = publish_envelope(
+         event_type="presence_changed",
+         payload={},
+         channel=PRESENCE_CHANNEL,
+     )
++    if envelope is not None:
++        from common.realtime_channels import publish_channels_presence
++
++        transaction.on_commit(
++            lambda: publish_channels_presence(envelope), robust=True,
++        )
++    return envelope
+ 
+ 
+ def publish_notification_after_commit(notification_id: int) -> None:
+@@ -280,6 +317,60 @@ def publish_message(message_id: int) -> dict[str, Any] | None:
+     )
+ 
+ 
++def publish_delivery_after_commit(message_ids: Iterable[int], recipient_id: int | None = None) -> None:
++    ids = tuple(dict.fromkeys(int(message_id) for message_id in message_ids if message_id))
++    if not ids:
++        return
++    transaction.on_commit(
++        lambda: publish_delivery_receipt(ids, recipient_id), robust=True,
++    )
++
++
++def publish_delivery_receipt(message_ids: Iterable[int], recipient_id: int | None = None) -> list[dict[str, Any]]:
++    """Tell original senders that a recipient retrieved their messages.
++
++    No message body, email status or recipient identity is put on the wire.
++    """
++    from quotes.models import QuoteRequestMessage
++
++    ids = tuple(dict.fromkeys(int(message_id) for message_id in message_ids if message_id))
++    if not ids:
++        return []
++    if recipient_id is None:
++        # A delivery receipt is always for one authenticated recipient.  Never
++        # fan out a broad id list to every sender when no reader was supplied.
++        return []
++    rows = QuoteRequestMessage.objects.filter(
++        pk__in=ids, recipient_id=int(recipient_id),
++    ).only(
++        "id", "sender_id", "recipient_id", "managed_job_id",
++        "quote_request_id", "visibility", "delivered_at",
++    )
++    groups: dict[tuple[int, str], list[int]] = defaultdict(list)
++    delivered_at: dict[int, str] = {}
++    for row in rows:
++        if not row.sender_id or row.sender_id == row.recipient_id or not row.delivered_at:
++            continue
++        chat_key, _event = _message_chat(row)
++        groups[(row.sender_id, chat_key)].append(row.id)
++        delivered_at[row.id] = row.delivered_at.isoformat()
++    envelopes = []
++    for (sender_id, chat_key), message_ids in groups.items():
++        envelope = publish_to_users(
++            [sender_id],
++            "message_delivered",
++            {
++                "message_ids": sorted(message_ids),
++                "chat_key": chat_key,
++                "delivered_at": max(delivered_at[message_id] for message_id in message_ids),
++            },
++            idempotency_key=f"delivered:{sender_id}:{','.join(map(str, sorted(message_ids)))}",
++        )
++        if envelope is not None:
++            envelopes.append(envelope)
++    return envelopes
++
++
+ def publish_read_after_commit(message_ids: Iterable[int], reader_id: int | None) -> None:
+     ids = tuple(dict.fromkeys(int(message_id) for message_id in message_ids if message_id))
+     if not ids or not reader_id:
+@@ -297,19 +388,22 @@ def publish_read_receipt(message_ids: Iterable[int], reader_id: int) -> list[dic
+     if not ids:
+         return []
+     rows = list(
+-        QuoteRequestMessage.objects.filter(pk__in=ids).only(
++        QuoteRequestMessage.objects.filter(pk__in=ids, recipient_id=int(reader_id)).only(
+             "id", "sender_id", "recipient_id", "managed_job_id",
+-            "quote_request_id", "visibility", "read_at",
++            "quote_request_id", "visibility", "read_at", "delivered_at",
+         )
+     )
+     groups: dict[tuple[int, str], list[int]] = defaultdict(list)
+     read_at: dict[int, str] = {}
++    delivered_at: dict[int, str] = {}
+     for row in rows:
+         if not row.sender_id or row.sender_id == int(reader_id) or not row.read_at:
+             continue
+         chat_key, _event = _message_chat(row)
+         groups[(row.sender_id, chat_key)].append(row.id)
+         read_at[row.id] = row.read_at.isoformat()
++        if row.delivered_at:
++            delivered_at[row.id] = row.delivered_at.isoformat()
+     envelopes = []
+     for (sender_id, chat_key), message_ids in groups.items():
+         envelope = publish_to_users(
+@@ -320,6 +414,11 @@ def publish_read_receipt(message_ids: Iterable[int], reader_id: int) -> list[dic
+                 "chat_key": chat_key,
+                 "reader_id": int(reader_id),
+                 "read_at": max(read_at[message_id] for message_id in message_ids),
++                "seen_at": max(read_at[message_id] for message_id in message_ids),
++                "delivered_at": max(
++                    delivered_at.get(message_id, read_at[message_id])
++                    for message_id in message_ids
++                ),
+             },
+             idempotency_key=f"read:{sender_id}:{reader_id}:{','.join(map(str, sorted(message_ids)))}",
+         )
+@@ -342,6 +441,8 @@ def ready_event(payload: dict[str, Any]) -> str:
+ __all__ = [
+     "PRESENCE_CHANNEL",
+     "publish_message_after_commit",
++    "publish_delivery_after_commit",
++    "publish_delivery_receipt",
+     "publish_notification_after_commit",
+     "publish_presence_changed",
+     "publish_read_after_commit",
+diff --git a/config/asgi.py b/config/asgi.py
+index 1cd9765..4a7fcff 100644
+--- a/config/asgi.py
++++ b/config/asgi.py
+@@ -1,9 +1,25 @@
+-"""
+-ASGI config for printy_API project.
++"""ASGI config for printy_API project.
++
++Django continues to serve HTTP.  Daphne/Uvicorn route authenticated WebSocket
++connections through Channels and its Redis channel layer.
+ """
+ import os
++
+ from django.core.asgi import get_asgi_application
+ 
+ os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
+ 
+-application = get_asgi_application()
++# Initialise Django before importing the consumer/routing modules.
++django_asgi_application = get_asgi_application()
++
++from channels.auth import AuthMiddlewareStack  # noqa: E402
++from channels.routing import ProtocolTypeRouter, URLRouter  # noqa: E402
++
++from config.routing import websocket_urlpatterns  # noqa: E402
++
++application = ProtocolTypeRouter({
++    "http": django_asgi_application,
++    "websocket": AuthMiddlewareStack(
++        URLRouter(websocket_urlpatterns),
++    ),
++})
+diff --git a/config/settings.py b/config/settings.py
+index 4eb67b6..9c7bdb6 100644
+--- a/config/settings.py
++++ b/config/settings.py
+@@ -1160,6 +1160,7 @@ MIDDLEWARE = [
+ 
+ ROOT_URLCONF = "config.urls"
+ WSGI_APPLICATION = "config.wsgi.application"
++ASGI_APPLICATION = "config.asgi.application"
+ 
+ TEMPLATES = [
+     {
+@@ -1232,6 +1233,21 @@ else:
+         "A per-process LocMemCache is only allowed in DEBUG and test runs."
+     )
+ 
++# Channels uses the same Redis deployment as the shared cache.  InMemory is a
++# local-development/test convenience only; production cannot reach this branch
++# without REDIS_URL because of the shared-cache guard above.
++if REDIS_URL:
++    CHANNEL_LAYERS = {
++        "default": {
++            "BACKEND": "channels_redis.core.RedisChannelLayer",
++            "CONFIG": {"hosts": [REDIS_URL]},
++        }
++    }
++else:
++    CHANNEL_LAYERS = {
++        "default": {"BACKEND": "channels.layers.InMemoryChannelLayer"}
++    }
++
+ 
+ def _evaluate_shared_cache(*, required, caches, num_proxies=None):
+     """Pure evaluation of the cache / proxy settings (unit-testable).
+diff --git a/config/test_settings.py b/config/test_settings.py
+index 6b90513..5489a07 100644
+--- a/config/test_settings.py
++++ b/config/test_settings.py
+@@ -124,6 +124,14 @@ CACHES = {
+ }
+ SHARED_CACHE_REQUIRED = False
+ 
++# Socket tests never need a running Redis service.  A real-Redis integration
++# run can override CHANNEL_LAYERS with TEST_REDIS_URL explicitly.
++CHANNEL_LAYERS = {
++    "default": {
++        "BACKEND": "channels.layers.InMemoryChannelLayer",
++    }
++}
++
+ PASSWORD_HASHERS = [
+     "django.contrib.auth.hashers.MD5PasswordHasher",
+ ]
+diff --git a/deploy/nginx.api.example.conf b/deploy/nginx.api.example.conf
+index 44ad4d2..8d666b7 100644
+--- a/deploy/nginx.api.example.conf
++++ b/deploy/nginx.api.example.conf
+@@ -64,6 +64,23 @@ server {
+     # Catch-all: nothing else under /media/ is public.
+     location ^~ /media/                       { return 404; }
+ 
++    # --- Authenticated Channels socket -------------------------------------
++    # Daphne serves both HTTP and WebSocket upgrades on this upstream. Keep
++    # this location ahead of the ordinary API location and do not buffer it.
++    location /ws/ {
++        proxy_pass http://127.0.0.1:8000;
++        proxy_http_version 1.1;
++        proxy_set_header Upgrade $http_upgrade;
++        proxy_set_header Connection "upgrade";
++        proxy_set_header Host $host;
++        proxy_set_header X-Forwarded-Host $host;
++        proxy_set_header X-Forwarded-Proto $scheme;
++        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
++        proxy_read_timeout 3600s;
++        proxy_send_timeout 3600s;
++        proxy_buffering off;
++    }
++
+     # --- API application ----------------------------------------------------
+     location /api/ {
+         proxy_pass http://127.0.0.1:8000;
+diff --git a/docs/DEPLOY_NOTES.md b/docs/DEPLOY_NOTES.md
+index 5fecb7e..eaa81a8 100644
+--- a/docs/DEPLOY_NOTES.md
++++ b/docs/DEPLOY_NOTES.md
+@@ -19,7 +19,7 @@ set:
+ | --- | --- | --- |
+ | `MPESA_CALLBACK_SECRET` | `python -c "import secrets; print(secrets.token_urlsafe(48))"` | Daraja callbacks are unsigned; this secret, carried in the callback URL, is their authentication. It must be ≥ 32 URL-safe characters. |
+ | `ALLOWED_HOSTS` | e.g. `api.printy.ke` | There is no default any more; `*` and local-only lists are refused. |
+-| `REDIS_URL` | e.g. `redis://127.0.0.1:6379/1` | Throttles and the Daraja token cache must be shared across gunicorn workers. Set this and run `scripts/deploy.sh`: it installs `redis-server` when the address is local and Redis is missing, and stops before the restart when Redis does not answer. |
++| `REDIS_URL` | e.g. `redis://127.0.0.1:6379/1` | Throttles and the Daraja token cache must be shared across Daphne workers. Set this and run `scripts/deploy.sh`: it installs `redis-server` when the address is local and Redis is missing, and stops before the restart when Redis does not answer. |
+ 
+ Also recommended:
+ - `MPESA_CALLBACK_ALLOWED_IPS`: pin it after verifying the real Safaricom
+@@ -45,8 +45,22 @@ python manage.py check --deploy   # must show no printy.E0xx errors
+   sign-in fails.
+ - `redis` is the client for Django's RedisCache. Without it, startup fails
+   once `REDIS_URL` is set.
++- `channels`, `channels-redis` and `daphne` provide the authenticated
++  `/ws/realtime/` socket and its Redis channel layer. Install them before
++  restarting the ASGI service; an HTTP-only Gunicorn process cannot serve it.
+ 
+-`psycopg2-binary` is unchanged.
++`psycopg2-binary` is unchanged. The Channels change requires no database
++migration.
++
++### ASGI and nginx
++
++Run Daphne with `config.asgi:application` on `0.0.0.0:8000` (or the address
++used by the existing upstream). `REDIS_URL` now configures both the shared
++cache and `channels_redis`; production must not use the in-memory channel
++layer. Merge the `/ws/` location from `deploy/nginx.api.example.conf` into the
++API server block and validate it with `sudo nginx -t` before reloading.
++`scripts/deploy.sh` restarts the unit named by `PRINTY_ASGI_UNIT` (default
++`daphne`), then performs its normal HTTP health probe.
+ 
+ ```bash
+ pip install -r requirements.txt
+@@ -71,8 +85,10 @@ python manage.py migrate --plan   # review
+ python manage.py migrate --noinput
+ ```
+ 
+-Back up the database first. CI now runs the whole suite on PostgreSQL 16, but
+-the migrations have not been run against a copy of the production data.
++Back up the database first. Review both the migration plan and the
++`delivered_at` column before applying it. The full SQLite suite passed, but
++these migrations have not been run against PostgreSQL or a copy of production
++data.
+ 
+ ## 4. Data reports to run on production (read-only)
+ 
+@@ -125,7 +141,7 @@ access_log /var/log/nginx/printy_api.access.log printy_masked;
+ ```
+ 
+ Also:
+-- **gunicorn:** if `--access-logfile` is enabled, it logs the path too.
++- **Daphne:** if `--access-logfile` is enabled, it logs the path too.
+   Disable it (nginx already logs requests), or put the same masking in a
+   custom `access_log_format`.
+ - **Django:** the `payments` logger never logs the secret; it logs the
+@@ -187,7 +203,7 @@ afterwards, even when the customer paid.
+ Procedure:
+ 
+ 1. Pick a quiet period. Note the time.
+-2. Set the new secret and restart gunicorn.
++2. Set the new secret and restart daphne.
+ 3. After the in-flight window (`MPESA_STK_IN_FLIGHT_SECONDS`, default 180 s),
+    list the prompts sent before the rotation that never got a callback:
+    ```python
+diff --git a/docs/PRODUCTION_DEPLOYMENT_RUNBOOK.md b/docs/PRODUCTION_DEPLOYMENT_RUNBOOK.md
+index 2c2494a..4e43e09 100644
+--- a/docs/PRODUCTION_DEPLOYMENT_RUNBOOK.md
++++ b/docs/PRODUCTION_DEPLOYMENT_RUNBOOK.md
+@@ -15,12 +15,19 @@ This runbook documents the deployment flow only. It does not execute deployment.
+ 
+ ## Backend deployment
+ 
++The backend is served by Daphne using `config.asgi:application`, not by an
++HTTP-only Gunicorn process. Daphne serves the normal Django HTTP routes and the
++authenticated `/ws/realtime/` Channels socket. `REDIS_URL` must point to the
++shared Redis instance used by the channel layer. The nginx `/ws/` location must
++forward `Upgrade` and `Connection: upgrade` headers; see
++`deploy/nginx.api.example.conf`.
++
+ ### One command (preferred)
+ 
+ `scripts/deploy.sh` encodes the manual sequence below into a single fail-fast command. It installs
+ dependencies, runs `check --deploy`, applies migrations, refreshes the Sites framework and static
+-files, restarts gunicorn, and then probes the live API. On failure it prints the failing step, the
+-gunicorn and nginx logs, and the command to roll back to the previous commit.
++files, restarts Daphne, and then probes the live API. On failure it prints the failing step, the
++Daphne and nginx logs, and the command to roll back to the previous commit.
+ 
+ Install it once per server (it lives in the repo, so it is reviewed and version-controlled):
+ 
+@@ -44,10 +51,11 @@ Useful overrides:
+ PRINTY_MIGRATE_PLAN=1 ./deploy_printy.sh   # list pending migrations, change nothing
+ PRINTY_RELOAD_NGINX=1 ./deploy_printy.sh   # also reload nginx (only after a config change)
+ PRINTY_SKIP_PIP=1    ./deploy_printy.sh   # skip dependency install
++PRINTY_ASGI_UNIT=printy-api ./deploy_printy.sh  # use your Daphne systemd unit
+ ```
+ 
+ It refuses to run if `.env` is missing or empty, and takes an exclusive `flock` so two deploys cannot
+-race each other through `git pull`, `migrate` and the gunicorn restart. A transcript is appended to
++race each other through `git pull`, `migrate` and the Daphne restart. A transcript is appended to
+ `deploy.log` in the app directory (`*.log` is gitignored).
+ 
+ ### Manual sequence
+@@ -73,11 +81,13 @@ python manage.py create_printy_manager_user
+ python manage.py create_printy_house_broker_user
+ # -> copy PRINTY_MANAGER_USER_ID / PRINTY_HOUSE_BROKER_USER_ID into .env
+ #    (examples: PRINTY_MANAGER_USER_ID=1, PRINTY_HOUSE_BROKER_USER_ID=2)
+-sudo systemctl restart gunicorn
++# Daphne command used by the unit (adjust bind address to the nginx upstream):
++# daphne -b 0.0.0.0 -p 8000 config.asgi:application
++sudo systemctl restart daphne
+ sudo systemctl restart nginx
+-sudo systemctl status gunicorn --no-pager
++sudo systemctl status daphne --no-pager
+ sudo systemctl status nginx --no-pager
+-journalctl -u gunicorn -n 80 --no-pager
++journalctl -u daphne -n 80 --no-pager
+ sudo tail -n 80 /var/log/nginx/error.log
+ ```
+ 
+@@ -111,6 +121,18 @@ Then deploy according to the actual hosting target:
+ 
+ ## Common failures and fixes
+ 
++### WebSocket shows Reconnecting or Offline
++
++- confirm Daphne, not Gunicorn, serves `config.asgi:application` on port 8000
++- confirm nginx has the `/ws/` upgrade location and `sudo nginx -t` passes
++- confirm `REDIS_URL` is reachable and the same Redis is used by every ASGI worker
++- check that the browser origin is in `CORS_ALLOWED_ORIGINS`/`CSRF_TRUSTED_ORIGINS`;
++  same-origin Nuxt proxies forward the original origin and forwarded host headers
++- typing must be an authorized socket event; legacy `/api/me/typing/` remains only
++  as an SSE compatibility endpoint and no longer publishes Channels typing events
++- use the workspace **Refresh** button after restoring the network or signing in again;
++  `/api/me/changes/` remains the polling fallback
++
+ ### `python manage.py check --deploy` fails
+ 
+ - missing secure settings or env values
+@@ -154,5 +176,5 @@ Then deploy according to the actual hosting target:
+ - verify `MPESA_CALLBACK_URL` is `https://api.printy.ke/api/payments/mpesa/callback/`. The code appends `MPESA_CALLBACK_SECRET` automatically, so Daraja is given `…/callback/<secret>/`. Any URL registered by hand must include the secret.
+ - a 403 in the logs means the secret or the source IP was rejected: check `MPESA_CALLBACK_ALLOWED_IPS` / `MPESA_TRUSTED_PROXIES` (see `docs/DARAJA_PRODUCTION_CHECKLIST.md`). A 404 means an unknown CheckoutRequestID.
+ - verify `MPESA_ENV`, shortcode, passkey, consumer key, and consumer secret all belong to the same environment
+-- check nginx/gunicorn logs for callback requests and response codes
++- check nginx/Daphne logs for callback requests and response codes
+ - confirm no firewall or proxy issue blocks Safaricom reachability
+diff --git a/docs/env_vars.md b/docs/env_vars.md
+index 1263df1..699bad1 100644
+--- a/docs/env_vars.md
++++ b/docs/env_vars.md
+@@ -221,7 +221,7 @@ Throttle keys use the real client IP: `X-Forwarded-For` is trusted only from
+ 
+ | Variable | Example | Notes / if missing |
+ | --- | --- | --- |
+-| `REDIS_URL` | `redis://127.0.0.1:6379/1` | The default cache holds every throttle counter (auth, OTP request/verify), the Daraja OAuth token and the cached manager listings. It must be shared by all gunicorn workers. **If missing with `DEBUG=False`**, startup fails ("REDIS_URL must be set when DEBUG=False"), and `manage.py check` reports `printy.E020` if the cache is not RedisCache. It must start with `redis://`, `rediss://` or `unix://`. **If missing with `DEBUG=true`** (or in tests), a per-process LocMemCache is used. Requires the `redis` package (in `requirements.txt`). OTP codes and attempt counters are database rows and do not need Redis. |
++| `REDIS_URL` | `redis://127.0.0.1:6379/1` | The default cache holds every throttle counter (auth, OTP request/verify), the Daraja OAuth token and the cached manager listings. It must be shared by all Daphne/ASGI workers. The same URL configures the Django Channels Redis channel layer for `/ws/realtime/`. **If missing with `DEBUG=False`**, startup fails ("REDIS_URL must be set when DEBUG=False"), and `manage.py check` reports `printy.E020` if the cache is not RedisCache. It must start with `redis://`, `rediss://` or `unix://`. **If missing with `DEBUG=true`** (or in tests), a per-process LocMemCache and in-memory channel layer are used only for local development/tests. Requires the `redis`, `channels-redis` and `daphne` packages. OTP codes and attempt counters are database rows and do not need Redis. |
+ | `CACHE_KEY_PREFIX` | `printy` (default) | Key prefix inside Redis. Change it only if several apps share one Redis database. |
+ | `MPESA_TRUSTED_PROXIES` | `127.0.0.1,::1` (default) | The one "trusted proxy" list for the whole app. It decides the real client IP for **every** throttle and for the M-Pesa callback allowlist (`common.client_ip.resolve_client_ip`). **If missing**, the default (local nginx on loopback) applies. If a load balancer sits in front of nginx and is not listed, every request appears to come from the balancer: all users share one throttle bucket and callbacks are refused. |
+ | `NUM_PROXIES` | leave unset | **Not used.** DRF's `NUM_PROXIES` trusts the last N `X-Forwarded-For` hops from any peer, which can be spoofed. Every throttle uses `MPESA_TRUSTED_PROXIES` instead. If it is set (env or `REST_FRAMEWORK`), `manage.py check` warns with `printy.W903` and the value is ignored. |
+@@ -244,7 +244,8 @@ Throttle keys use the real client IP: `X-Forwarded-For` is trusted only from
+ 
+ | Variable | Example | Notes |
+ | --- | --- | --- |
+-| `NUXT_PUBLIC_API_BASE_URL` | `https://api.printy.ke/api` | Required for the deployed frontend. |
++| `NUXT_PUBLIC_API_BASE` | `https://api.printy.ke/api` | Required for the deployed static frontend. The socket URL is derived as `wss://api.printy.ke/ws/realtime/`; no token is put in the URL. Both `NUXT_PUBLIC_API_BASE` and the legacy `NUXT_PUBLIC_API_BASE_URL` name are accepted. |
++| `NUXT_API_BASE` | `http://127.0.0.1:8000` | Server-side only for `yarn dev`/Node SSR. It proxies both `/api/` and `/ws/realtime/` so host-only HttpOnly cookies remain first-party. In production, set this to the backend origin rather than leaving a loopback address in the deployed process environment. |
+ | `NUXT_PUBLIC_SITE_URL` | `https://printy.ke` | Used for canonical runtime site references. |
+ 
+ Production frontend safety behavior:
+diff --git a/jobs/messaging.py b/jobs/messaging.py
+index 2e7442b..08912ea 100644
+--- a/jobs/messaging.py
++++ b/jobs/messaging.py
+@@ -22,7 +22,11 @@ from jobs.models import ManagedJob
+ from jobs.timing_config import STAGES_BY_KEY, STAGE_ORDER, stage_for_status
+ from notifications.models import Notification
+ from notifications.services import notify
+-from quotes.messaging import create_quote_message
++from quotes.messaging import (
++    create_quote_message,
++    mark_message_read as record_quote_message_read,
++    mark_messages_delivered,
++)
+ from quotes.models import QuoteRequestAttachment, QuoteRequestMessage
+ 
+ 
+@@ -325,7 +329,10 @@ def stage_message_payload(job: ManagedJob, user, role: str, audience: str, reque
+             "is_mine": message.sender_id == getattr(user, "id", None),
+             "audience": audience,
+             "created_at": message.created_at,
++            "sent_at": message.sent_at or message.created_at,
++            "delivered_at": message.delivered_at,
+             "read_at": message.read_at,
++            "seen_at": message.read_at,
+             "attachments": (message.metadata or {}).get("attachments", []),
+         }
+         for message in messages
+@@ -353,6 +360,10 @@ def job_message_bundle(job: ManagedJob, user, request=None):
+     elif role == PRINTER:
+         audiences = [AUDIENCE_PRINTER]
+ 
++    # Retrieving an authorized conversation is the delivery receipt.  Do this
++    # before serializing so the response and the sender's socket event agree.
++    for audience in audiences:
++        mark_messages_delivered(visible_messages(job, role, audience), user)
+     audience_payloads = [
+         stage_message_payload(job, user, role, audience, request=request)
+         for audience in audiences
+@@ -399,13 +410,7 @@ def job_message_bundle(job: ManagedJob, user, request=None):
+ 
+ 
+ def mark_message_read(message: QuoteRequestMessage, user):
+-    if message.recipient_id and message.recipient_id == getattr(user, "id", None) and message.read_at is None:
+-        from django.utils import timezone
+-
+-        message.read_at = timezone.now()
+-        message.save(update_fields=["read_at", "updated_at"])
+-        from common.realtime import publish_read_after_commit
+-
+-        publish_read_after_commit([message.pk], user.pk)
++    if message.recipient_id and message.recipient_id == getattr(user, "id", None):
++        record_quote_message_read(message)
+     return message
+ 
+diff --git a/quotes/messaging.py b/quotes/messaging.py
+index b796f3e..79e4203 100644
+--- a/quotes/messaging.py
++++ b/quotes/messaging.py
+@@ -5,6 +5,7 @@ import threading
+ from django.conf import settings
+ from django.core.mail import EmailMultiAlternatives
+ from django.db import transaction
++from django.db.models import F, Q
+ from django.template.loader import render_to_string
+ from django.utils import timezone
+ 
+@@ -606,26 +607,92 @@ def create_quote_message(
+     return message
+ 
+ 
+-def mark_message_read(message):
++def _receipt_queryset(queryset):
++    """Only a real recipient can produce a delivery or seen receipt."""
++    return queryset.filter(recipient__isnull=False).exclude(sender=F("recipient"))
++
++
++def mark_messages_delivered(queryset, viewer=None):
++    """Record delivery when an authorized API returns a recipient's messages.
++
++    This is deliberately called by message-list/detail projections, never by a
++    socket connection, presence heartbeat, SSE event or email sender.  The
++    timestamp is written once and the original sender is notified afterwards.
++    """
++    if viewer is not None:
++        if not getattr(viewer, "is_authenticated", False):
++            return 0
++        queryset = queryset.filter(recipient=viewer)
++    queryset = _receipt_queryset(queryset).filter(delivered_at__isnull=True)
++    ids = list(queryset.values_list("id", flat=True)[:500])
++    if not ids:
++        return 0
++    updated = queryset.filter(id__in=ids).update(delivered_at=timezone.now())
++    recipient_ids = list(
++        QuoteRequestMessage.objects.filter(id__in=ids)
++        .exclude(recipient_id__isnull=True)
++        .values_list("recipient_id", flat=True)
++        .distinct()
++    )
++    if recipient_ids:
++        from common.realtime import publish_delivery_after_commit
++
++        for recipient_id in recipient_ids:
++            publish_delivery_after_commit(ids, recipient_id)
++    return updated
++
++
++def mark_message_read(message, viewer=None):
++    # A read is stronger evidence than a list retrieval: if an older row has no
++    # delivered_at, record both facts in the same receipt transaction.  Public
++    # callers pass the authenticated viewer; internal legacy callers may omit it.
++    if viewer is not None and (
++        not getattr(viewer, "is_authenticated", False)
++        or message.recipient_id != getattr(viewer, "pk", None)
++    ):
++        return message
++    if message.recipient_id is None or message.sender_id == message.recipient_id:
++        return message
++    timestamp = timezone.now()
++    update_fields = []
+     if message.read_at is None:
+-        message.read_at = timezone.now()
+-        message.save(update_fields=["read_at", "updated_at"])
++        message.read_at = timestamp
++        update_fields.append("read_at")
++    if message.delivered_at is None:
++        message.delivered_at = timestamp
++        update_fields.append("delivered_at")
++    if update_fields:
++        update_fields.append("updated_at")
++        message.save(update_fields=update_fields)
+         from common.realtime import publish_read_after_commit
+ 
+         publish_read_after_commit([message.pk], message.recipient_id)
+     return message
+ 
+ 
+-def mark_messages_read(queryset):
++def mark_messages_read(queryset, viewer=None):
++    # Preserve an earlier delivery timestamp; a read must never move it backwards.
++    # When a viewer is supplied, neither delivery nor read state can escape the
++    # authenticated recipient's queryset.
++    if viewer is not None:
++        if not getattr(viewer, "is_authenticated", False):
++            return 0
++        queryset = queryset.filter(recipient=viewer)
++    mark_messages_delivered(queryset, viewer)
+     unread_queryset = queryset.filter(read_at__isnull=True)
+     messages = list(
+         unread_queryset.only(
+             "id", "recipient_id", "sender_id", "managed_job_id",
+-            "quote_request_id", "visibility", "read_at",
++            "quote_request_id", "visibility", "read_at", "delivered_at",
+         )
+     )
+     timestamp = timezone.now()
+     updated = unread_queryset.update(read_at=timestamp, updated_at=timestamp)
++    # The read endpoint is an authorized recipient projection.  Fill the
++    # delivery field for legacy rows without replacing an existing value.
++    QuoteRequestMessage.objects.filter(
++        id__in=[message.pk for message in messages], delivered_at__isnull=True,
++    ).exclude(sender=F("recipient")).update(delivered_at=timestamp)
+     by_reader = {}
+     for message in messages:
+         if message.recipient_id:
+diff --git a/quotes/models.py b/quotes/models.py
+index da330d8..ccc7596 100644
+--- a/quotes/models.py
++++ b/quotes/models.py
+@@ -948,6 +948,12 @@ class QuoteRequestMessage(TimeStampedModel):
+         verbose_name=_("proposed finishing"),
+         help_text=_("Optional proposed finishing selections in a conversation message."),
+     )
++    delivered_at = models.DateTimeField(
++        null=True,
++        blank=True,
++        verbose_name=_("delivered at"),
++        help_text=_("When the recipient retrieved this message through an authorized API."),
++    )
+     read_at = models.DateTimeField(
+         null=True,
+         blank=True,
+diff --git a/requirements.txt b/requirements.txt
+index f3694e9..07d30c3 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -1,10 +1,13 @@
+ asgiref==3.11.1
+ attrs==25.4.0
++channels==4.3.2
++channels-redis==4.3.0
+ certifi==2026.1.4
+ cffi==2.0.0
+ charset-normalizer==3.4.4
+ colorama==0.4.6
+ cryptography==46.0.5
++daphne==4.2.3
+ distlib==0.3.9
+ Django==5.2.11
+ django-allauth==65.14.3
+diff --git a/scripts/deploy.sh b/scripts/deploy.sh
+index 6c93799..8052c61 100755
+--- a/scripts/deploy.sh
++++ b/scripts/deploy.sh
+@@ -18,6 +18,7 @@
+ #   PRINTY_RELOAD_NGINX 1 to also reload nginx      (default: skip; see note below)
+ #   PRINTY_MIGRATE_PLAN 1 to stop after listing pending migrations, changing nothing
+ #   PRINTY_SKIP_PIP     1 to skip dependency install (offline / fast redeploys)
++#   PRINTY_ASGI_UNIT    systemd unit for Daphne (default: daphne)
+ #   PRINTY_INSTALL_CRON 1 to (re)install the scheduled jobs from scripts/printy.cron
+ #                       (lost-callback recovery + automatic payouts). Default: skip
+ #                       and print a hint, so a deploy never quietly changes cron.
+@@ -32,7 +33,7 @@ RELOAD_NGINX="${PRINTY_RELOAD_NGINX:-0}"
+ MIGRATE_PLAN="${PRINTY_MIGRATE_PLAN:-0}"
+ SKIP_PIP="${PRINTY_SKIP_PIP:-0}"
+ INSTALL_CRON="${PRINTY_INSTALL_CRON:-0}"
+-GUNICORN_UNIT="${PRINTY_GUNICORN_UNIT:-gunicorn}"
++ASGI_UNIT="${PRINTY_ASGI_UNIT:-daphne}"
+ STARTED_AT="$(date +%s)"
+ STEP="startup"
+ PREV_SHA=""
+@@ -49,7 +50,7 @@ exec > >(tee -a "$LOG_FILE") 2>&1
+ step() { STEP="$1"; printf '\n\033[1;34m==> %s\033[0m\n' "$1"; }
+ info() { printf '    %s\n' "$1"; }
+ 
+-# Two concurrent deploys would race on git pull, migrate and the gunicorn
++# Two concurrent deploys would race on git pull, migrate and the daphne
+ # restart. Serialise them. flock ships with util-linux, so it is present on
+ # Ubuntu/Debian; if it is somehow missing, warn and continue rather than block.
+ LOCK_FILE="${PRINTY_DEPLOY_LOCK:-/tmp/printy_deploy.lock}"
+@@ -67,15 +68,15 @@ on_error() {
+   # $1 when called explicitly, otherwise the exit status inherited from ERR.
+   local code="${1:-$?}"
+   fail "deploy FAILED at step: ${STEP} (exit ${code})"
+-  printf '\n--- last 40 lines: journalctl -u %s ---\n' "$GUNICORN_UNIT"
+-  sudo journalctl -u "$GUNICORN_UNIT" -n 40 --no-pager 2>/dev/null || true
++  printf '\n--- last 40 lines: journalctl -u %s ---\n' "$ASGI_UNIT"
++  sudo journalctl -u "$ASGI_UNIT" -n 40 --no-pager 2>/dev/null || true
+   printf '\n--- last 40 lines: /var/log/nginx/error.log ---\n'
+   sudo tail -n 40 /var/log/nginx/error.log 2>/dev/null || true
+   if [ -n "$PREV_SHA" ]; then
+     printf '\nRollback (code only - do NOT reverse the schema blindly):\n'
+     printf '    git -C %s checkout %s\n' "$APP_DIR" "$PREV_SHA"
+     printf '    source %s/env/bin/activate && python manage.py collectstatic --noinput\n' "$APP_DIR"
+-    printf '    sudo systemctl restart %s\n' "$GUNICORN_UNIT"
++    printf '    sudo systemctl restart %s\n' "$ASGI_UNIT"
+     printf 'Review the applied migrations first - see the runbook "Rollback notes".\n'
+   fi
+   exit "$code"
+@@ -172,7 +173,7 @@ fi
+ step "Migrations"
+ # Distinguish "nothing to do" from "could not read the plan". Swallowing a failure
+ # here would report a database outage as "no pending migrations" and then restart
+-# gunicorn for nothing. `showmigrations --plan` is the command whose output marks
++# daphne for nothing. `showmigrations --plan` is the command whose output marks
+ # pending migrations with `[ ]`; `migrate --plan` lists operations without that
+ # marker, which made this guard silently skip unapplied migrations.
+ if ! PENDING="$("$PY" manage.py showmigrations --plan 2>&1)"; then
+@@ -222,8 +223,8 @@ fi
+ 
+ # ----------------------------------------------------------------- restart ---
+ 
+-step "Restarting ${GUNICORN_UNIT}"
+-sudo systemctl restart "$GUNICORN_UNIT"
++step "Restarting ${ASGI_UNIT}"
++sudo systemctl restart "$ASGI_UNIT"
+ 
+ # nginx only needs a reload when its config changes; restarting it on every code
+ # deploy is needless downtime. Opt in with PRINTY_RELOAD_NGINX=1.
+@@ -260,13 +261,13 @@ ELAPSED=$(( $(date +%s) - STARTED_AT ))
+ STEP="summary"
+ # The health probe above is the real gate. Report the unit state without letting
+ # it fail the script, so a successful deploy is never reported as a failure.
+-SVC="$(systemctl is-active "$GUNICORN_UNIT" 2>/dev/null || true)"
++SVC="$(systemctl is-active "$ASGI_UNIT" 2>/dev/null || true)"
+ printf '\n\033[1;32m=== deployed OK in %ss ===\033[0m\n' "$ELAPSED"
+ printf 'commit : %s\n' "$(git rev-parse --short HEAD)"
+ printf 'service: %s\n' "${SVC:-unknown}"
+ if [ "$SVC" != "active" ]; then
+-  printf 'WARNING: %s is not active but the health probe passed - check the unit name\n' "$GUNICORN_UNIT"
++  printf 'WARNING: %s is not active but the health probe passed - check the unit name\n' "$ASGI_UNIT"
+ fi
+ printf 'log    : %s\n' "$LOG_FILE"
+ printf '\nRecent service log:\n'
+-sudo journalctl -u "$GUNICORN_UNIT" -n 15 --no-pager 2>/dev/null || true
++sudo journalctl -u "$ASGI_UNIT" -n 15 --no-pager 2>/dev/null || true
+diff --git a/api/test_message_receipts.py b/api/test_message_receipts.py
+new file mode 100644
+index 0000000..06a8c2e
+--- /dev/null
++++ b/api/test_message_receipts.py
+@@ -0,0 +1,123 @@
++"""Persisted chat delivery/seen receipts and their wire projection."""
++from __future__ import annotations
++
++from unittest.mock import patch
++
++from django.test import TestCase, override_settings
++from django.utils import timezone
++
++from accounts.models import User
++from common import realtime
++from quotes.messaging import mark_message_read, mark_messages_delivered
++from quotes.models import QuoteRequest, QuoteRequestMessage
++
++
++@override_settings(PASSWORD_HASHERS=["django.contrib.auth.hashers.MD5PasswordHasher"])
++class MessageReceiptTests(TestCase):
++    def setUp(self):
++        self.buyer = User.objects.create_user(
++            email="receipt-buyer@example.test", password="pass12345",
++            role=User.Role.CLIENT, name="Receipt Buyer",
++        )
++        self.manager = User.objects.create_user(
++            email="receipt-manager@example.test", password="pass12345",
++            role=User.Role.PARTNER, name="Receipt Manager",
++        )
++        self.outsider = User.objects.create_user(
++            email="receipt-outsider@example.test", password="pass12345",
++            role=User.Role.CLIENT, name="Receipt Outsider",
++        )
++        self.quote_request = QuoteRequest.objects.create(
++            created_by=self.buyer,
++            assigned_manager=self.manager,
++            customer_name="Receipt Buyer",
++            customer_email=self.buyer.email,
++        )
++
++    def _message(self, **kwargs):
++        values = {
++            "quote_request": self.quote_request,
++            "sender": self.manager,
++            "recipient": self.buyer,
++            "sender_role": QuoteRequestMessage.SenderRole.MANAGER,
++            "recipient_role": QuoteRequestMessage.RecipientRole.CLIENT,
++            "message_type": QuoteRequestMessage.MessageType.QUOTE_CONVERSATION,
++            "body": "private message body",
++            "sent_at": timezone.now(),
++        }
++        values.update(kwargs)
++        return QuoteRequestMessage.objects.create(**values)
++
++    def test_delivery_requires_the_recipient_and_seen_preserves_delivery(self):
++        message = self._message(email_status=QuoteRequestMessage.EmailStatus.SENT)
++        queryset = QuoteRequestMessage.objects.filter(pk=message.pk)
++
++        # Email status is not a chat receipt, and another account cannot create one.
++        self.assertIsNone(message.delivered_at)
++        self.assertEqual(mark_messages_delivered(queryset, self.outsider), 0)
++        message.refresh_from_db()
++        self.assertIsNone(message.delivered_at)
++
++        with patch("common.realtime.publish_delivery_after_commit") as published:
++            self.assertEqual(mark_messages_delivered(queryset, self.buyer), 1)
++            published.assert_called_once()
++        message.refresh_from_db()
++        first_delivered = message.delivered_at
++        self.assertIsNotNone(first_delivered)
++        self.assertIsNone(message.read_at)
++        self.assertEqual(mark_messages_delivered(queryset, self.buyer), 0)
++        message.refresh_from_db()
++        self.assertEqual(message.delivered_at, first_delivered)
++
++        with patch("common.realtime.publish_read_after_commit") as published:
++            mark_message_read(message)
++            published.assert_called_once_with([message.pk], self.buyer.pk)
++        message.refresh_from_db()
++        self.assertIsNotNone(message.read_at)
++        self.assertEqual(message.delivered_at, first_delivered)
++
++    def test_receipt_events_contain_timestamps_but_no_body_or_email_status(self):
++        message = self._message(
++            delivered_at=timezone.now(), read_at=timezone.now(),
++            email_status=QuoteRequestMessage.EmailStatus.SENT,
++        )
++        with patch("common.realtime.publish_to_users", return_value={"id": "delivery"}) as publish:
++            self.assertEqual(len(realtime.publish_delivery_receipt([message.pk], self.buyer.pk)), 1)
++        delivery = publish.call_args.args[2]
++        self.assertEqual(delivery["message_ids"], [message.pk])
++        self.assertIn("delivered_at", delivery)
++        self.assertNotIn("body", delivery)
++        self.assertNotIn("recipient_id", delivery)
++        self.assertNotIn("email_status", delivery)
++
++        with patch("common.realtime.publish_to_users", return_value={"id": "read"}) as publish:
++            self.assertEqual(len(realtime.publish_read_receipt([message.pk], self.buyer.pk)), 1)
++        read = publish.call_args.args[2]
++        self.assertIn("seen_at", read)
++        self.assertIn("delivered_at", read)
++        self.assertNotIn("body", read)
++        self.assertNotIn("email_status", read)
++
++    def test_receipt_publication_cannot_cross_recipient_boundaries(self):
++        other_recipient = User.objects.create_user(
++            email="receipt-other-recipient@example.test", password="pass12345",
++            role=User.Role.CLIENT, name="Other Recipient",
++        )
++        message = self._message(recipient=other_recipient, read_at=timezone.now(), delivered_at=timezone.now())
++
++        with patch("common.realtime.publish_to_users") as publish:
++            self.assertEqual(realtime.publish_read_receipt([message.pk], self.buyer.pk), [])
++            self.assertEqual(realtime.publish_delivery_receipt([message.pk], self.buyer.pk), [])
++            self.assertEqual(realtime.publish_delivery_receipt([message.pk]), [])
++            publish.assert_not_called()
++
++        mark_message_read(message, self.buyer)
++        message.refresh_from_db()
++        self.assertIsNotNone(message.read_at)
++        # The other recipient's row was already read in this fixture; use a
++        # fresh unread row to prove an authenticated non-recipient is a no-op.
++        unread = self._message(recipient=other_recipient)
++        mark_message_read(unread, self.buyer)
++        unread.refresh_from_db()
++        self.assertIsNone(unread.read_at)
++        self.assertIsNone(unread.delivered_at)
+diff --git a/api/test_realtime_channels.py b/api/test_realtime_channels.py
+new file mode 100644
+index 0000000..cb1a5f8
+--- /dev/null
++++ b/api/test_realtime_channels.py
+@@ -0,0 +1,324 @@
++"""Integration tests for the authenticated Channels invalidation socket."""
++from __future__ import annotations
++
++import asyncio
++import os
++from unittest.mock import patch
++from uuid import uuid4
++
++from asgiref.sync import async_to_sync
++from channels.db import database_sync_to_async
++from channels.layers import get_channel_layer
++from channels.testing import WebsocketCommunicator
++from django.conf import settings
++from django.core.cache import cache
++from django.db import transaction
++from django.test import TransactionTestCase, override_settings
++from rest_framework_simplejwt.tokens import RefreshToken
++
++from accounts.models import User
++from common import realtime
++from common.realtime_channels import RealtimeConsumer
++from quotes.models import QuoteRequest
++
++REDIS_URL = os.environ.get("TEST_REDIS_URL", "").strip()
++
++
++def _layer_settings():
++    if REDIS_URL:
++        return {
++            "default": {
++                "BACKEND": "channels_redis.core.RedisChannelLayer",
++                "CONFIG": {"hosts": [REDIS_URL]},
++            }
++        }
++    return {"default": {"BACKEND": "channels.layers.InMemoryChannelLayer"}}
++
++
++class RealtimeChannelsTests(TransactionTestCase):
++    """Buyer, manager and printer sockets are open at the same time.
++
++    Set TEST_REDIS_URL to exercise the actual channels_redis backend.  Without
++    it the same tests use Channels' in-memory layer and need no service.
++    """
++
++    def setUp(self):
++        super().setUp()
++        cache.clear()
++        self.settings_override = override_settings(
++            REDIS_URL=REDIS_URL,
++            CHANNEL_LAYERS=_layer_settings(),
++        )
++        self.settings_override.enable()
++        self.addCleanup(self.settings_override.disable)
++        self.buyer = User.objects.create_user(
++            email="channels-buyer@example.com", password="pass12345", role=User.Role.CLIENT,
++        )
++        self.manager = User.objects.create_user(
++            email="channels-manager@example.com", password="pass12345", role=User.Role.PARTNER,
++        )
++        self.printer = User.objects.create_user(
++            email="channels-printer@example.com", password="pass12345", role=User.Role.PRODUCTION,
++        )
++        self.quote_request = QuoteRequest.objects.create(
++            created_by=self.buyer,
++            assigned_manager=self.manager,
++            customer_name="Channels Buyer",
++            customer_email=self.buyer.email,
++        )
++        # Token creation writes an OutstandingToken row and must happen in the
++        # synchronous test setup, not inside an asyncio scenario.
++        self.tokens = {
++            user.pk: str(RefreshToken.for_user(user).access_token)
++            for user in (self.buyer, self.manager, self.printer)
++        }
++        self.communicators = []
++
++    def tearDown(self):
++        if not REDIS_URL:
++            async_to_sync(get_channel_layer().flush)()
++        super().tearDown()
++
++    def _run(self, scenario):
++        async def run():
++            try:
++                await scenario()
++            finally:
++                # Disconnect on the same loop that ran the communicator.
++                for communicator in self.communicators:
++                    await communicator.disconnect()
++
++        async_to_sync(run)()
++
++    def _communicator(self, user=None, *, origin="https://printy.ke"):
++        from config.asgi import application
++
++        headers = [(b"host", b"api.printy.ke")]
++        if origin is not None:
++            headers.append((b"origin", origin.encode()))
++        if user is not None:
++            token = self.tokens[user.pk]
++            cookie = f"{settings.AUTH_COOKIE_ACCESS_NAME}={token}"
++            headers.append((b"cookie", cookie.encode()))
++        communicator = WebsocketCommunicator(application, "/ws/realtime/", headers=headers)
++        self.communicators.append(communicator)
++        return communicator
++
++    async def _connect(self, communicator):
++        connected, _close = await communicator.connect()
++        self.assertTrue(connected)
++
++    async def _assert_quiet(self, communicator):
++        with self.assertRaises(asyncio.TimeoutError):
++            await asyncio.wait_for(communicator.receive_json_from(), timeout=0.15)
++
++    def test_three_roles_are_isolated_and_receive_only_safe_metadata(self):
++        self._run(self._three_role_scenario)
++
++    async def _three_role_scenario(self):
++        buyer_socket = self._communicator(self.buyer)
++        manager_socket = self._communicator(self.manager)
++        printer_socket = self._communicator(self.printer)
++        # All three handshakes are deliberately open simultaneously.
++        await self._connect(buyer_socket)
++        await self._connect(manager_socket)
++        await self._connect(printer_socket)
++
++        payload = {
++            "notification_id": 91,
++            "object_type": "managed_job",
++            "object_id": 17,
++            "managed_job_id": 17,
++            "quote_request_id": None,
++            "event": "job_status_updated",
++            "body": "private message body must not cross the socket",
++            "sender_id": self.manager.pk,
++            "recipient_id": self.buyer.pk,
++            "unread_count": 4,
++        }
++        await database_sync_to_async(realtime.publish_to_users)(
++            [self.buyer.pk], "notification", payload, idempotency_key=f"buyer:{uuid4().hex}",
++        )
++        event = await asyncio.wait_for(buyer_socket.receive_json_from(), timeout=2)
++        self.assertEqual(event["type"], "notification")
++        self.assertEqual(event["data"]["managed_job_id"], 17)
++        self.assertNotIn("body", event["data"])
++        self.assertNotIn("sender_id", event["data"])
++        self.assertNotIn("recipient_id", event["data"])
++        self.assertNotIn("unread_count", event["data"])
++        await self._assert_quiet(manager_socket)
++        await self._assert_quiet(printer_socket)
++
++        await database_sync_to_async(realtime.publish_to_users)(
++            [self.manager.pk], "message",
++            {"message_id": 12, "managed_job_id": 17, "event": "job_message_received", "body": "secret"},
++            idempotency_key=f"manager:{uuid4().hex}",
++        )
++        manager_event = await asyncio.wait_for(manager_socket.receive_json_from(), timeout=2)
++        self.assertEqual(manager_event["data"]["message_id"], 12)
++        self.assertNotIn("body", manager_event["data"])
++        await self._assert_quiet(buyer_socket)
++        await self._assert_quiet(printer_socket)
++
++        await database_sync_to_async(realtime.publish_to_users)(
++            [self.printer.pk], "message",
++            {"message_id": 13, "managed_job_id": 17, "event": "job_message_received"},
++            idempotency_key=f"printer:{uuid4().hex}",
++        )
++        printer_event = await asyncio.wait_for(printer_socket.receive_json_from(), timeout=2)
++        self.assertEqual(printer_event["data"]["message_id"], 13)
++        await self._assert_quiet(buyer_socket)
++        await self._assert_quiet(manager_socket)
++
++    def test_disconnect_finalizes_the_last_user_connection(self):
++        consumer = RealtimeConsumer()
++        consumer.user_id = self.buyer.pk
++        consumer.channel_name = "test-disconnect-channel"
++        with (
++            patch("common.realtime.unregister_connection", return_value=0) as unregister,
++            patch("accounts.presence.mark_offline") as mark_offline,
++            patch("common.realtime.publish_presence_changed") as publish_presence,
++        ):
++            consumer._disconnected()
++        unregister.assert_called_once_with(self.buyer.pk, consumer.channel_name)
++        mark_offline.assert_called_once()
++        self.assertEqual(mark_offline.call_args.args[0].pk, self.buyer.pk)
++        publish_presence.assert_called_once_with()
++
++    def test_socket_typing_is_authorized_and_cannot_inject_identities(self):
++        self._run(self._socket_typing_scenario)
++
++    async def _socket_typing_scenario(self):
++        buyer_socket = self._communicator(self.buyer)
++        manager_socket = self._communicator(self.manager)
++        printer_socket = self._communicator(self.printer)
++        for communicator in (buyer_socket, manager_socket, printer_socket):
++            await self._connect(communicator)
++        chat_key = f"quote:{self.quote_request.pk}"
++        await buyer_socket.send_json_to({"type": "typing", "chat_key": chat_key, "typing": True})
++        event = await asyncio.wait_for(manager_socket.receive_json_from(), timeout=2)
++        self.assertEqual(event["type"], "typing")
++        self.assertEqual(event["data"]["chat_key"], chat_key)
++        self.assertEqual(event["data"]["sender_id"], self.buyer.pk)
++        self.assertNotIn("body", event["data"])
++        self.assertNotIn("recipient_id", event["data"])
++        await self._assert_quiet(buyer_socket)
++        await self._assert_quiet(printer_socket)
++
++        # A printer is not a participant in this quote conversation.
++        await printer_socket.send_json_to({"type": "typing", "chat_key": chat_key, "typing": True})
++        await self._assert_quiet(manager_socket)
++        await self._assert_quiet(buyer_socket)
++
++        # Extra fields are not a side channel for a body or a spoofed sender.
++        await buyer_socket.send_json_to({
++            "type": "typing", "chat_key": chat_key, "typing": True,
++            "sender_id": self.printer.pk, "body": "private",
++        })
++        await self._assert_quiet(manager_socket)
++        await buyer_socket.send_json_to({"type": "message", "chat_key": chat_key, "body": "private"})
++        await self._assert_quiet(manager_socket)
++
++    def test_anonymous_socket_is_rejected(self):
++        self._run(self._anonymous_scenario)
++
++    async def _anonymous_scenario(self):
++        communicator = self._communicator(origin="https://printy.ke")
++        connected, close_code = await communicator.connect()
++        self.assertFalse(connected)
++        self.assertEqual(close_code, 4401)
++
++    def test_untrusted_origin_is_rejected_even_with_a_valid_cookie(self):
++        self._run(self._origin_scenario)
++
++    async def _origin_scenario(self):
++        communicator = self._communicator(self.buyer, origin="https://attacker.example")
++        connected, close_code = await communicator.connect()
++        self.assertFalse(connected)
++        self.assertEqual(close_code, 4403)
++
++    def test_channels_publication_waits_for_database_commit(self):
++        with override_settings(REDIS_URL=""):
++            with patch("common.realtime_channels.publish_channels_to_users") as publish:
++                with transaction.atomic():
++                    realtime.publish_to_users(
++                        [self.buyer.pk], "notification", {"notification_id": 1},
++                        idempotency_key=f"commit:{uuid4().hex}",
++                    )
++                    publish.assert_not_called()
++                publish.assert_called_once()
++
++    def test_rollback_does_not_consume_the_channels_retry(self):
++        key = f"rollback:{uuid4().hex}"
++        with override_settings(REDIS_URL=""):
++            with patch("common.realtime_channels.publish_channels_to_users") as publish:
++                with self.assertRaises(RuntimeError):
++                    with transaction.atomic():
++                        realtime.publish_to_users(
++                            [self.buyer.pk], "notification", {"notification_id": 1},
++                            idempotency_key=key,
++                        )
++                        raise RuntimeError("roll back")
++                publish.assert_not_called()
++                # The legacy marker may already exist; Channels must still get
++                # a post-commit retry with the same stable event identity.
++                realtime.publish_to_users(
++                    [self.buyer.pk], "notification", {"notification_id": 1},
++                    idempotency_key=key,
++                )
++                publish.assert_called_once()
++                self.assertTrue(publish.call_args.args[1]["id"].startswith("channels-"))
++
++    def test_existing_invalidation_helpers_wait_for_commit(self):
++        with (
++            patch("common.realtime.publish_notification") as notification,
++            patch("common.realtime.publish_message") as message,
++            patch("common.realtime.publish_read_receipt") as read_receipt,
++        ):
++            with transaction.atomic():
++                realtime.publish_notification_after_commit(11)
++                realtime.publish_message_after_commit(12)
++                realtime.publish_read_after_commit([13], self.buyer.pk)
++                notification.assert_not_called()
++                message.assert_not_called()
++                read_receipt.assert_not_called()
++            notification.assert_called_once_with(11)
++            message.assert_called_once_with(12)
++            read_receipt.assert_called_once_with((13,), self.buyer.pk)
++
++    def test_presence_invalidation_waits_for_commit(self):
++        with override_settings(REDIS_URL=""):
++            with patch("common.realtime_channels.publish_channels_presence") as publish:
++                with transaction.atomic():
++                    realtime.publish_presence_changed()
++                    publish.assert_not_called()
++                publish.assert_called_once()
++
++    def test_loopback_proxy_can_forward_a_preview_origin(self):
++        self._run(self._proxy_origin_scenario)
++
++    async def _proxy_origin_scenario(self):
++        communicator = self._communicator(self.buyer, origin="https://www.printy.ke")
++        communicator.scope["client"] = ("127.0.0.1", 12345)
++        communicator.scope["headers"].extend([
++            (b"x-forwarded-host", b"www.printy.ke"),
++            (b"x-forwarded-proto", b"https"),
++        ])
++        await self._connect(communicator)
++
++    def test_loopback_forwarded_headers_cannot_invent_an_untrusted_origin(self):
++        self._run(self._untrusted_proxy_origin_scenario)
++
++    async def _untrusted_proxy_origin_scenario(self):
++        communicator = self._communicator(self.buyer, origin="https://attacker.example")
++        communicator.scope["client"] = ("127.0.0.1", 12345)
++        communicator.scope["headers"].extend([
++            (b"x-forwarded-host", b"attacker.example"),
++            (b"x-forwarded-proto", b"https"),
++        ])
++        connected, close_code = await communicator.connect()
++        self.assertFalse(connected)
++        self.assertEqual(close_code, 4403)
++
++
++__all__ = ["RealtimeChannelsTests"]
+diff --git a/common/realtime_channels.py b/common/realtime_channels.py
+new file mode 100644
+index 0000000..b2ad001
+--- /dev/null
++++ b/common/realtime_channels.py
+@@ -0,0 +1,382 @@
++"""Authenticated Django Channels transport for safe realtime metadata.
++
++The HTTP API remains the source of truth.  A socket receives a small envelope
++for its own user (or a generic presence invalidation), never a message body or
++another user's notification.  Its only client-to-server action is a validated
++typing indicator; the browser uses invalidations as hints to call authorized
++APIs again.
++"""
++from __future__ import annotations
++
++import asyncio
++import json
++import logging
++import re
++from http.cookies import SimpleCookie
++from typing import Any
++from urllib.parse import urlparse
++
++from channels.db import database_sync_to_async
++from channels.generic.websocket import AsyncWebsocketConsumer
++from channels.layers import get_channel_layer
++from django.conf import settings
++from rest_framework_simplejwt.authentication import JWTAuthentication
++
++logger = logging.getLogger(__name__)
++
++PRESENCE_GROUP = "printy-presence"
++_AUTHENTICATION_CLOSED = 4401
++_ORIGIN_CLOSED = 4403
++
++
++def user_group(user_id: int) -> str:
++    """Return a Channels-safe group name for one authenticated account."""
++    return f"printy-user-{int(user_id)}"
++
++
++def _publish_socket_typing(user_id: int, chat_key: str, typing: bool) -> bool:
++    """Validate a socket typing frame in a synchronous Django worker thread."""
++    if not isinstance(chat_key, str) or not re.fullmatch(
++        r"(?:job:\d+:(?:client|printer)|quote:\d+)", chat_key
++    ):
++        return False
++    if type(typing) is not bool:
++        return False
++    from django.contrib.auth import get_user_model
++
++    from api.realtime_views import emit_typing
++
++    user = get_user_model().objects.filter(pk=int(user_id), is_active=True).first()
++    if user is None:
++        return False
++    return emit_typing(user=user, chat_key=chat_key, typing=typing) is not None
++
++
++def _header(scope: dict[str, Any], name: str) -> str:
++    wanted = name.lower().encode("latin-1")
++    for key, value in scope.get("headers", []):
++        if key.lower() == wanted:
++            return value.decode("latin-1")
++    return ""
++
++
++def _access_token(scope: dict[str, Any]) -> str:
++    cookie = SimpleCookie()
++    try:
++        cookie.load(_header(scope, "cookie"))
++    except Exception:
++        return ""
++    name = str(getattr(settings, "AUTH_COOKIE_ACCESS_NAME", "__Host-printy-access"))
++    morsel = cookie.get(name)
++    return morsel.value if morsel is not None else ""
++
++
++def _origin_allowed(scope: dict[str, Any]) -> bool:
++    """Apply the same trusted-origin boundary used by cookie API auth."""
++    origin = _header(scope, "origin").strip()
++    if not origin:
++        # Non-browser test clients and server-to-server callers do not have an
++        # Origin header. Browsers always send one for a WebSocket handshake.
++        return True
++    parsed = urlparse(origin)
++    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
++        return False
++    candidate = f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
++    trusted = {
++        str(item).rstrip("/")
++        for setting in ("CORS_ALLOWED_ORIGINS", "CSRF_TRUSTED_ORIGINS")
++        for item in (getattr(settings, setting, []) or [])
++        if item
++    }
++    if candidate in trusted:
++        return True
++    # A same-origin socket is valid even when it is not listed as a CORS
++    # origin (for example, api.printy.ke calling its own socket).
++    host = _header(scope, "host").strip()
++    scheme = "https" if scope.get("scheme") == "wss" else "http"
++    if host and candidate == f"{scheme}://{host}".rstrip("/"):
++        return True
++    # A same-origin Nuxt/nginx proxy forwards the public host and protocol.
++    # Trust that information only when the immediate peer is loopback; an
++    # external client cannot spoof it to bypass the origin allowlist.
++    client = scope.get("client") or ("", 0)
++    forwarded_host = _header(scope, "x-forwarded-host").strip()
++    forwarded_proto = _header(scope, "x-forwarded-proto").strip().lower()
++    if (
++        client[0] in {"127.0.0.1", "::1"}
++        and forwarded_host
++        and forwarded_proto in {"http", "https"}
++    ):
++        forwarded_origin = f"{forwarded_proto}://{forwarded_host}".rstrip("/")
++        # Forwarded headers identify the proxy hop, not a new trust root.  Do
++        # not let a loopback client invent an arbitrary public origin.
++        return candidate == forwarded_origin and candidate in trusted
++    return False
++
++
++def _authenticated_user_id(scope: dict[str, Any]) -> int | None:
++    """Resolve the HttpOnly JWT first, then Django's session user.
++
++    This runs in a sync thread because SimpleJWT and Django's user manager are
++    synchronous.  No token or user id is accepted from the WebSocket URL or
++    from a client message.
++    """
++    raw_token = _access_token(scope)
++    if raw_token:
++        try:
++            authentication = JWTAuthentication()
++            validated = authentication.get_validated_token(raw_token)
++            user = authentication.get_user(validated)
++        except Exception:
++            return None
++        if not getattr(user, "is_active", False):
++            return None
++        return int(user.pk)
++
++    user = scope.get("user")
++    if user is None or not getattr(user, "is_authenticated", False):
++        return None
++    if not getattr(user, "is_active", False):
++        return None
++    return int(user.pk)
++
++
++def _safe_envelope(envelope: dict[str, Any]) -> dict[str, Any] | None:
++    """Whitelist the small metadata needed by the existing API watchers.
++
++    In particular, deliberately do not copy ``body``, ``sender_id``,
++    ``recipient_id``, ``unread_count`` or arbitrary keys from a publisher.
++    """
++    event_type = str(envelope.get("type") or "")
++    payload = envelope.get("data")
++    if not isinstance(payload, dict):
++        return None
++    common = ("object_type", "object_id", "managed_job_id", "quote_request_id", "event")
++    if event_type == "notification":
++        allowed = (*common, "notification_id")
++    elif event_type == "message":
++        allowed = (*common, "message_id")
++    elif event_type == "message_read":
++        allowed = ("message_ids", "chat_key", "read_at", "seen_at", "delivered_at")
++    elif event_type == "message_delivered":
++        allowed = ("message_ids", "chat_key", "delivered_at")
++    elif event_type == "typing":
++        # Only the authenticated conversation participant and expiry are
++        # needed by the browser.  Never copy arbitrary publisher fields.
++        allowed = ("chat_key", "sender_id", "typing", "expires_at")
++    elif event_type == "presence_changed":
++        allowed = ()
++    else:
++        return None
++    data = {key: payload[key] for key in allowed if key in payload}
++    return {
++        "id": str(envelope.get("id") or ""),
++        "type": event_type,
++        "data": data,
++        "created_at": envelope.get("created_at"),
++    }
++
++
++def _send_group(group: str, envelope: dict[str, Any]) -> int:
++    safe = _safe_envelope(envelope)
++    if safe is None:
++        return 0
++    layer = get_channel_layer()
++    if layer is None:
++        return 0
++    # The existing publication helpers are synchronous (including on_commit
++    # callbacks), so adapt the async channel-layer API at this boundary.
++    from asgiref.sync import async_to_sync
++
++    try:
++        async_to_sync(layer.group_send)(
++            group,
++            {"type": "realtime.invalidation", "envelope": safe},
++        )
++    except Exception as exc:
++        # A channel-layer outage must never undo a committed database action.
++        # The frontend's changes-feed poll remains available.
++        logger.warning("Channels invalidation failed for group=%s: %s", group, exc)
++        return 0
++    return 1
++
++
++def publish_channels_to_users(user_ids, envelope: dict[str, Any]) -> int:
++    """Send one sanitized envelope only to each specified user's group."""
++    ids = list(dict.fromkeys(int(user_id) for user_id in user_ids if user_id))
++    if not ids:
++        return 0
++    return sum(_send_group(user_group(user_id), envelope) for user_id in ids)
++
++
++def publish_channels_presence(envelope: dict[str, Any]) -> int:
++    """Broadcast only a generic presence invalidation, with no user data."""
++    return _send_group(PRESENCE_GROUP, envelope)
++
++
++class RealtimeConsumer(AsyncWebsocketConsumer):
++    """Private socket for invalidations and authorized typing frames."""
++
++    def __init__(self, *args, **kwargs):
++        super().__init__(*args, **kwargs)
++        self.user_id: int | None = None
++        self.group_name = ""
++        self._joined = False
++        self._heartbeat_task: asyncio.Task | None = None
++
++    async def connect(self):
++        if not _origin_allowed(self.scope):
++            await self.close(code=_ORIGIN_CLOSED)
++            return
++        user_id = await database_sync_to_async(_authenticated_user_id)(self.scope)
++        if user_id is None:
++            await self.close(code=_AUTHENTICATION_CLOSED)
++            return
++        self.user_id = user_id
++        self.group_name = user_group(user_id)
++        try:
++            await self.channel_layer.group_add(self.group_name, self.channel_name)
++            await self.channel_layer.group_add(PRESENCE_GROUP, self.channel_name)
++        except Exception as exc:
++            logger.warning("Could not join realtime groups: %s", exc)
++            for group in (self.group_name, PRESENCE_GROUP):
++                try:
++                    await self.channel_layer.group_discard(group, self.channel_name)
++                except Exception:
++                    pass
++            await self.close(code=1011)
++            return
++        self._joined = True
++        await self.accept()
++        try:
++            await database_sync_to_async(self._connected)()
++        except Exception as exc:
++            # Presence is supplemental; a cache/database bookkeeping failure
++            # must not take down an otherwise authenticated socket.
++            logger.warning("Could not initialize realtime presence: %s", exc)
++        self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
++
++    def _connected(self) -> None:
++        # Keep the existing multi-tab presence tracking in sync with SSE and
++        # WebSocket connections.  No presence payload is sent to the socket.
++        from accounts.presence import touch
++        from common import realtime
++
++        from django.contrib.auth import get_user_model
++
++        user = get_user_model().objects.filter(pk=self.user_id).first()
++        if user is None:
++            return
++        realtime.register_connection(user.pk, self.channel_name)
++        touch(user)
++
++    async def _heartbeat_loop(self) -> None:
++        seconds = max(1, int(getattr(settings, "REALTIME_HEARTBEAT_SECONDS", 20)))
++        try:
++            while True:
++                await asyncio.sleep(seconds)
++                if self.user_id is None:
++                    return
++                valid = await database_sync_to_async(self._heartbeat)()
++                if not valid:
++                    await self.close(code=_AUTHENTICATION_CLOSED)
++                    return
++        except asyncio.CancelledError:
++            raise
++        except Exception as exc:
++            logger.warning("Realtime heartbeat failed: %s", exc)
++
++    def _heartbeat(self) -> bool:
++        from accounts.presence import touch
++        from common import realtime
++
++        from django.contrib.auth import get_user_model
++
++        raw_token = _access_token(self.scope)
++        if raw_token:
++            try:
++                JWTAuthentication().get_validated_token(raw_token)
++            except Exception:
++                return False
++        user = get_user_model().objects.filter(pk=self.user_id).first()
++        if user is None or not user.is_active or user.pk != self.user_id:
++            return False
++        realtime.renew_connection(user.pk, self.channel_name)
++        touch(user)
++        return True
++
++    async def receive(self, text_data=None, bytes_data=None):
++        """Accept typing only; never accept an arbitrary event or recipient.
++
++        The authenticated socket user is the sender.  Conversation membership
++        is checked again on every frame by ``_publish_socket_typing``.
++        """
++        if self.user_id is None or bytes_data is not None or text_data is None:
++            return
++        try:
++            payload = json.loads(text_data)
++        except (TypeError, ValueError):
++            return
++        if not isinstance(payload, dict) or payload.get("type") != "typing":
++            return
++        # Do not forward extra fields: they could be an attempted body,
++        # recipient id, sender id, or arbitrary event injection.
++        if set(payload) - {"type", "chat_key", "typing"}:
++            return
++        chat_key = payload.get("chat_key")
++        typing = payload.get("typing")
++        if not isinstance(chat_key, str) or type(typing) is not bool:
++            return
++        await database_sync_to_async(_publish_socket_typing)(
++            self.user_id, chat_key, typing,
++        )
++
++    async def realtime_invalidation(self, event):
++        envelope = event.get("envelope")
++        if not isinstance(envelope, dict):
++            return
++        # _safe_envelope is applied again at the consumer boundary so a
++        # malformed/internal publisher cannot inject a body through a group.
++        safe = _safe_envelope(envelope)
++        if safe is None:
++            return
++        await self.send(text_data=json.dumps(safe, separators=(",", ":"), ensure_ascii=False))
++
++    async def disconnect(self, code):
++        if self._heartbeat_task is not None:
++            self._heartbeat_task.cancel()
++            self._heartbeat_task = None
++        if self._joined:
++            try:
++                await self.channel_layer.group_discard(self.group_name, self.channel_name)
++                await self.channel_layer.group_discard(PRESENCE_GROUP, self.channel_name)
++            except Exception as exc:
++                logger.warning("Could not leave realtime groups: %s", exc)
++            self._joined = False
++        if self.user_id is not None:
++            try:
++                await database_sync_to_async(self._disconnected)()
++            except Exception as exc:
++                logger.warning("Could not finalize realtime presence: %s", exc)
++
++    def _disconnected(self) -> None:
++        from accounts.presence import mark_offline
++        from common import realtime
++
++        from django.contrib.auth import get_user_model
++
++        remaining = realtime.unregister_connection(self.user_id, self.channel_name)
++        if remaining == 0:
++            user = get_user_model().objects.filter(pk=self.user_id).first()
++            if user is not None:
++                mark_offline(user)
++                realtime.publish_presence_changed()
++
++
++__all__ = [
++    "PRESENCE_GROUP",
++    "RealtimeConsumer",
++    "publish_channels_presence",
++    "publish_channels_to_users",
++    "user_group",
++]
+diff --git a/config/routing.py b/config/routing.py
+new file mode 100644
+index 0000000..94b216d
+--- /dev/null
++++ b/config/routing.py
+@@ -0,0 +1,8 @@
++"""WebSocket routes for the ASGI application."""
++from django.urls import path
++
++from common.realtime_channels import RealtimeConsumer
++
++websocket_urlpatterns = [
++    path("ws/realtime/", RealtimeConsumer.as_asgi()),
++]
+diff --git a/quotes/migrations/0016_quoterequestmessage_delivered_at.py b/quotes/migrations/0016_quoterequestmessage_delivered_at.py
+new file mode 100644
+index 0000000..eaf4145
+--- /dev/null
++++ b/quotes/migrations/0016_quoterequestmessage_delivered_at.py
+@@ -0,0 +1,18 @@
++# Generated by Django 5.2.11 on 2026-12-25 21:05
++
++from django.db import migrations, models
++
++
++class Migration(migrations.Migration):
++
++    dependencies = [
++        ('quotes', '0015_alter_managercalculatorquote_status'),
++    ]
++
++    operations = [
++        migrations.AddField(
++            model_name='quoterequestmessage',
++            name='delivered_at',
++            field=models.DateTimeField(blank=True, help_text='When the recipient retrieved this message through an authorized API.', null=True, verbose_name='delivered at'),
++        ),
++    ]

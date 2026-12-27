@@ -1,6 +1,19 @@
 import type { UiRole } from '~/composables/useAuth'
+import { loadContacts, sendTypingOverSocket, useLive } from '~/composables/useLive'
+import { words } from '~/utils/format'
 
-export type ChatMessage = { id: number; body: string; mine: boolean; name: string; at: string; readAt: string | null }
+export type ChatMessage = {
+  id: number
+  body: string
+  mine: boolean
+  name: string
+  at: string
+  sentAt: string | null
+  deliveredAt: string | null
+  readAt: string | null
+  seenAt: string | null
+  pending?: boolean
+}
 export type Chat = {
   /** The same key printy_api uses in me/contacts/: "job:5:client" or "quote:7". */
   key: string
@@ -25,6 +38,22 @@ const PEOPLE: Record<UiRole, Record<string, string>> = {
   admin: { client: 'Client and manager', printer: 'Printer and manager' },
 }
 
+/** Map only timestamps returned by the authorized API projection. */
+function chatMessage(message: any, mine: boolean): ChatMessage {
+  const readAt = message.read_at || message.seen_at || null
+  return {
+    id: Number(message.id),
+    body: message.body ?? message.message ?? '',
+    mine,
+    name: message.sender_name || words(message.sender_role),
+    at: message.created_at || message.sent_at || '',
+    sentAt: message.sent_at || message.created_at || null,
+    deliveredAt: message.delivered_at || null,
+    readAt,
+    seenAt: message.seen_at || readAt,
+  }
+}
+
 const isUnread = (m: ChatMessage) => !m.mine && !m.readAt
 
 /** One job holds one conversation per audience: the client's and the printer's never mix. */
@@ -32,7 +61,7 @@ export function jobChats(role: UiRole, id: number, bundle: any, names: Record<st
   const all = (bundle?.stages || []).flatMap((stage: any) => stage.messages || [])
   return (bundle?.audiences || []).map((a: any) => {
     const messages: ChatMessage[] = all.filter((m: any) => m.audience === a.key)
-      .map((m: any) => ({ id: m.id, body: m.body, mine: !!m.is_mine, name: m.sender_name || words(m.sender_role), at: m.created_at, readAt: m.read_at || null }))
+      .map((m: any) => chatMessage(m, !!m.is_mine))
       .sort((x: ChatMessage, y: ChatMessage) => x.at.localeCompare(y.at))
     return {
       key: `job:${id}:${a.key}`, id, audience: a.key, topic, messages,
@@ -50,11 +79,35 @@ export function jobChats(role: UiRole, id: number, bundle: any, names: Record<st
 export function quoteMessages(role: UiRole, conversation: any[] = []): ChatMessage[] {
   return conversation
     .filter(m => m.message_type === 'quote_conversation' || !/^(quote|system|email)_/.test(m.message_type || ''))
-    .map(m => ({
-      id: m.id, body: m.message, mine: (m.sender_role === 'client') === (role === 'buyer'),
-      name: m.sender_name, at: m.created_at, readAt: m.read_at || null,
-    }))
+    .map(m => chatMessage(m, (m.sender_role === 'client') === (role === 'buyer')))
     .sort((a, b) => a.at.localeCompare(b.at))
+}
+
+/**
+ * Reconcile a reply response with the optimistic row before the parent clears
+ * it. Quote reply endpoints return the persisted message, not a full quote;
+ * accepting that row here prevents a reload failure from making a sent message
+ * vanish. Existing rows are left untouched so their persisted receipts win.
+ */
+export function mergeQuoteMessage(chat: Chat, role: UiRole, payload: any): Chat {
+  const rows = Array.isArray(payload?.conversation) ? payload.conversation : [payload]
+  const additions = quoteMessages(role, rows.filter(Boolean))
+  const byId = new Map(chat.messages.map(message => [message.id, message]))
+  for (const message of additions) {
+    if (!Number.isSafeInteger(message.id) || message.id <= 0) continue
+    const current = byId.get(message.id)
+    byId.set(message.id, current ? {
+      ...message,
+      ...current,
+      sentAt: current.sentAt || message.sentAt,
+      deliveredAt: current.deliveredAt || message.deliveredAt,
+      readAt: current.readAt || message.readAt,
+      seenAt: current.seenAt || message.seenAt,
+    } : message)
+  }
+  chat.messages = [...byId.values()].sort((a, b) => a.at.localeCompare(b.at) || a.id - b.id)
+  chat.at = chat.messages.at(-1)?.at || chat.at
+  return chat
 }
 
 export const quoteThread = (quote: any) => quote?.responses?.find((r: any) => r.id === quote.latest_response?.id)?.conversation || quote?.latest_response?.conversation || []
@@ -85,15 +138,57 @@ export async function sendChat(role: UiRole, chat: Chat, body: string) {
     : api(`client/responses/${chat.responseId}/reply/`, { method: 'POST', body: { message_type: 'client_question', message: body } })
 }
 
-/** Tells printy_api what has been seen, so the sender's ticks turn blue and the badges clear. */
-export async function markChatRead(chat: Chat) {
+const typingLastSent = new Map<string, number>()
+const typingActive = new Set<string>()
+
+/** Send typing only over the healthy, authenticated conversation socket. */
+export function sendTyping(chat: Chat, typing: boolean): 'sent' | 'skipped' {
+  const now = Date.now()
+  // Throttle keystroke bursts, but never throttle the final stop frame.
+  if (typing && now - (typingLastSent.get(chat.key) || 0) < 2_000) return 'skipped'
+  if (!typing && !typingActive.has(chat.key)) return 'skipped'
+  const { connection } = useLive()
+  if (connection.value !== 'live' || !sendTypingOverSocket(chat.key, typing)) return 'skipped'
+  typingLastSent.set(chat.key, Date.now())
+  if (typing) typingActive.add(chat.key)
+  else typingActive.delete(chat.key)
+  return 'sent'
+}
+
+function applyServerReceipt(message: ChatMessage, row: any) {
+  if (!row) return
+  const readAt = row.read_at || row.seen_at || null
+  const deliveredAt = row.delivered_at || null
+  if (readAt) {
+    message.readAt = readAt
+    message.seenAt = row.seen_at || readAt
+  }
+  if (deliveredAt) message.deliveredAt = deliveredAt
+}
+
+/** Tell printy_api what has been seen and apply only its persisted timestamps. */
+export async function markChatRead(chat: Chat, role?: UiRole) {
   const seen = chat.messages.filter(isUnread)
   if (!seen.length) return
-  chat.unread = 0
-  const now = new Date().toISOString()
   try {
-    if (chat.key.startsWith('job:')) for (const m of seen) { await api(`managed-jobs/${chat.id}/messages/${m.id}/read/`, { method: 'POST', body: {} }); m.readAt = now }
-    else { await api(`quote-requests/${chat.id}/messages/read/`, { method: 'POST', body: {} }); seen.forEach((m) => { m.readAt = now }) }
+    if (chat.key.startsWith('job:')) {
+      for (const message of seen) {
+        const result = await api(`managed-jobs/${chat.id}/messages/${message.id}/read/`, { method: 'POST', body: {} })
+        const updated = (result?.stages || []).flatMap((stage: any) => stage.messages || [])
+          .find((row: any) => Number(row.id) === message.id)
+        applyServerReceipt(message, updated)
+      }
+    } else {
+      await api(`quote-requests/${chat.id}/messages/read/`, { method: 'POST', body: {} })
+      // The legacy endpoint returns a count.  Fetch the authorized quote
+      // projection rather than manufacturing a browser timestamp.
+      if (role === 'buyer' || role === 'manager') {
+        const refreshed = await loadQuoteChat(role, chat.id)
+        chat.messages = refreshed.messages
+      }
+    }
+    chat.unread = chat.messages.filter(isUnread).length
+    await loadContacts()
   } catch { /* they stay unread on the server and are tried again next time */ }
 }
 

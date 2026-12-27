@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { ArrowRight } from 'lucide-vue-next'
 const auth = useAuth()
+const route = useRoute()
+const returnQuery = computed(() => ({ next: route.fullPath }))
 </script>
 <template>
   <div class="min-h-screen bg-canvas">
@@ -15,7 +17,7 @@ const auth = useAuth()
       </nav>
       <ClientOnly>
         <NuxtLink v-if="auth.user.value" :to="auth.home.value" class="btn btn-primary">My workspace <ArrowRight :size="14" /></NuxtLink>
-        <div v-else class="flex gap-2"><NuxtLink to="/auth/sign-in" class="btn btn-secondary">Sign in</NuxtLink><NuxtLink to="/auth/sign-up" class="btn btn-primary hidden sm:inline-flex">Create account</NuxtLink></div>
+        <div v-else class="flex gap-2"><NuxtLink :to="{ path: '/auth/sign-in', query: returnQuery }" class="btn btn-secondary">Sign in</NuxtLink><NuxtLink :to="{ path: '/auth/sign-up', query: returnQuery }" class="btn btn-primary hidden sm:inline-flex">Create account</NuxtLink></div>
       </ClientOnly>
     </header>
     <main class="mx-auto max-w-[1240px] px-5 pb-16 pt-7 sm:px-8"><slot /></main>

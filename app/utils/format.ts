@@ -11,6 +11,35 @@ export function dateTime(value?: string | null) {
   return Number.isNaN(d.getTime()) ? String(value) : d.toLocaleString('en-KE', { dateStyle: 'medium', timeStyle: 'short' })
 }
 
+/**
+ * A compact, ticking age for cards and notifications.  The parentheses are
+ * part of the label so a row can show exactly “(30 seconds ago)” without
+ * adding punctuation of its own.  Future dates use the same unit format.
+ */
+export function relativeTime(value?: string | null, now: Date | number | string = new Date()) {
+  if (!value) return ''
+  const date = new Date(value)
+  const current = now instanceof Date ? new Date(now.getTime()) : new Date(now)
+  if (Number.isNaN(date.getTime()) || Number.isNaN(current.getTime())) return ''
+  const difference = current.getTime() - date.getTime()
+  if (Math.abs(difference) < 5_000) return '(just now)'
+  const future = difference < 0
+  const seconds = Math.floor(Math.abs(difference) / 1000)
+  const units: [string, number][] = [
+    ['year', 365 * 24 * 60 * 60],
+    ['month', 30 * 24 * 60 * 60],
+    ['week', 7 * 24 * 60 * 60],
+    ['day', 24 * 60 * 60],
+    ['hour', 60 * 60],
+    ['minute', 60],
+    ['second', 1],
+  ]
+  const [unit, size] = units.find(([, unitSeconds]) => seconds >= unitSeconds) || units.at(-1)!
+  const amount = Math.max(1, Math.floor(seconds / size))
+  const label = `${amount} ${unit}${amount === 1 ? '' : 's'}`
+  return future ? `(in ${label})` : `(${label} ago)`
+}
+
 export function words(value?: string | null) {
   if (!value) return ''
   const text = String(value).replace(/[_-]+/g, ' ')

@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { managerOwnershipForQuote } from '~/utils/managerOwnership'
+import { paymentOutcome } from '~/utils/payment'
+
 const id = Number(useRoute().params.id)
 const quote = useResource(async () => (await api(`dashboard/client/quotes/${id}/`)).quote)
 const responses = useResource(() => api('client/responses/'))
@@ -11,8 +14,16 @@ const beforeAccept = computed(() => !['accepted', 'closed', 'rejected', 'decline
 const artworkDue = computed(() => response.value?.status === 'accepted' && !q.value?.artwork?.approved && extra.value?.payment?.status !== 'paid')
 const { contacts } = useLive()
 onMounted(loadContacts)
-// The same name as in the chat. A manager's profile can carry a different display name.
-const managerName = computed(() => contacts.value[`quote:${id}`]?.name || q.value?.assigned_manager?.display_name)
+// The backend owns this state. The normalizer only supplies a safe fallback for
+// older API responses; it never treats the Printy queue as a person.
+const ownership = computed(() => managerOwnershipForQuote(q.value))
+const managerDeclined = computed(() => quoteStatus(q.value).status === 'rejected' && response.value?.status !== 'rejected')
+const quoteSuccessful = computed(() => {
+  const status = String((response.value || q.value)?.status || '').toLowerCase()
+  return !managerDeclined.value && !ownership.value.is_overdue && ['accepted', 'closed'].includes(status)
+})
+const paymentSuccessful = computed(() => paymentOutcome(extra.value?.payment).key === 'paid')
+const managedJobCompleted = computed(() => ['completed', 'closed'].includes(String(q.value?.managed_job?.status || '').toLowerCase()))
 const { busy, run } = useAction()
 const reason = ref('')
 const change = ref('')
@@ -76,16 +87,16 @@ async function withManager() {
         <div class="grid items-start gap-5 lg:grid-cols-[minmax(0,1.4fr)_minmax(280px,1fr)]">
           <!-- On a phone the price comes before the chat. -->
           <div class="contents lg:block lg:space-y-5">
-            <section class="app-surface p-5">
+            <section class="app-surface role-info-card p-5">
               <h2 class="font-bold text-ink">Your request</h2>
               <ul class="mt-3 space-y-2 text-sm text-ink">
                 <li v-for="(s, i) in q.spec_summary" :key="i">{{ s.quantity }} × {{ s.product_name || s.title }} <span class="text-muted">{{ s.spec_text || [s.sides && words(s.sides.toLowerCase()), s.color_mode].filter(Boolean).join(' · ') }}</span></li>
               </ul>
-              <dl v-if="brief.length" class="mt-4 grid gap-x-8 gap-y-2 border-t border-line pt-4 text-sm sm:grid-cols-2"><div v-for="[label, value] in brief" :key="label" class="flex justify-between gap-3"><dt class="text-muted">{{ label }}</dt><dd class="text-right text-ink">{{ value }}</dd></div></dl>
+              <dl v-if="brief.length" class="role-display mt-4 grid gap-x-8 gap-y-2 rounded-lg border-t border-line p-3 pt-4 text-sm sm:grid-cols-2"><div v-for="[label, value] in brief" :key="label" class="flex justify-between gap-3"><dt class="text-muted">{{ label }}</dt><dd class="text-right text-ink">{{ value }}</dd></div></dl>
               <p class="mt-4 text-xs text-muted">Sent {{ dateTime(q.created_at) }}</p>
               <button v-if="beforeAccept && !q.managed_job" type="button" class="btn btn-quiet mt-3" :disabled="busy" @click="withdraw">Withdraw request</button>
             </section>
-            <section class="app-surface p-5">
+            <section class="app-surface role-info-card p-5" :class="{ 'app-surface-success': q.artwork?.approved }">
               <h2 class="font-bold text-ink">Artwork</h2>
               <p class="mt-2 text-sm text-muted">{{ q.artwork?.approved ? 'Artwork approved.' : q.artwork?.review?.note || q.artwork?.reference || (q.artwork?.state === 'missing' ? 'No file received yet.' : words(q.artwork?.review?.state || q.artwork?.state)) }}</p>
               <ul class="mt-2 text-sm"><li v-for="a in q.attachments" :key="a.id"><a :href="fileUrl(a.file_url || a.download_url || a.file)" class="text-action underline">{{ a.name || a.original_filename || 'Attached file' }}</a></li></ul>
@@ -94,16 +105,17 @@ async function withManager() {
             <QuoteMessages v-if="response" class="order-last lg:order-none" :quote="q" role="buyer" @sent="reload" />
           </div>
           <aside class="space-y-5">
-            <section class="app-surface p-5">
+            <section class="app-surface role-info-card p-5" :class="{ 'quote-card-declined': managerDeclined, 'quote-card-overdue': ownership.is_overdue, 'app-surface-success': quoteSuccessful }">
               <h2 class="font-bold text-ink">Quote</h2>
               <template v-if="['cancelled', 'rejected'].includes(quoteStatus(q).status) && response?.status !== 'rejected'">
-                <p class="mt-2 text-sm text-ink">{{ quoteStatus(q).status === 'cancelled' ? 'You withdrew this request.' : 'Your manager could not take this request.' }}</p>
+                <p class="mt-2 text-sm text-ink">{{ quoteStatus(q).status === 'cancelled' ? 'You withdrew this request.' : ownership.next_step.label }}</p>
+                <p class="mt-2 text-sm text-muted">{{ ownership.next_step.description }}</p>
                 <p v-if="q.decline_reason" class="mt-2 whitespace-pre-line text-sm text-muted">Reason: {{ q.decline_reason }}</p>
                 <NuxtLink to="/quote" class="btn btn-secondary mt-3">Start a new request</NuxtLink>
               </template>
-              <p v-else-if="!response" class="mt-2 text-sm text-muted">Your manager is preparing the price.</p>
+              <p v-else-if="!response" class="mt-2 text-sm text-muted">{{ ownership.next_step.description }}</p>
               <template v-else>
-                <p class="mt-2 text-3xl font-bold tabular-nums text-ink">{{ money(response.total) }}</p>
+                <p class="role-display mt-2 rounded-lg px-3 py-2 text-3xl font-bold tabular-nums text-ink">{{ money(response.total) }}</p>
                 <p v-if="response.per_piece" class="text-xs text-muted">{{ money(response.per_piece) }} each</p>
                 <p v-if="priceChange" class="mt-3 rounded-lg border border-line bg-canvas p-3 text-sm text-ink" role="status">Your manager changed the price from <span class="tabular-nums">{{ money(priceChange.price_updated_old_total) }}</span> to <b class="tabular-nums">{{ money(priceChange.price_updated_new_total) }}</b>.</p>
                 <p v-if="newDate" class="mt-3 rounded-lg border border-line bg-canvas p-3 text-sm text-ink" role="status">Your manager changed the date. It will be ready by <b>{{ dateTime(newDate) }}</b>.</p>
@@ -139,20 +151,29 @@ async function withManager() {
                 </div>
               </template>
             </section>
-            <section v-if="q.assigned_manager" class="app-surface flex items-center gap-4 p-5">
-              <ChatAvatar :name="managerName" :src="contacts[`quote:${id}`]?.avatar_url" :online="contacts[`quote:${id}`]?.online" :size="52" />
-              <div class="min-w-0">
-                <p class="mini-label">Your print manager</p>
-                <p class="font-bold text-ink">{{ managerName }}</p>
-                <p class="text-xs text-muted">{{ [q.assigned_manager.verification_detail, q.assigned_manager.trust_signal?.text].filter(Boolean).join(' · ') }}</p>
+            <section class="app-surface role-info-card p-5" data-testid="request-ownership">
+              <div class="flex items-center gap-4">
+                <ChatAvatar v-if="ownership.has_manager" :name="ownership.manager_name" :src="contacts[`quote:${id}`]?.avatar_url" :online="contacts[`quote:${id}`]?.online" :size="52" />
+                <div class="min-w-0">
+                  <p class="mini-label">Who has your request</p>
+                  <p class="font-bold text-ink">{{ ownership.manager_name || 'No manager assigned' }}</p>
+                  <p class="mt-1 text-sm text-ink">{{ ownership.next_step.label }}</p>
+                </div>
               </div>
+              <p class="mt-3 text-sm text-muted">{{ ownership.next_step.description }}</p>
+              <p v-if="ownership.response_by" class="mt-3 rounded-lg bg-canvas p-3 text-sm text-ink" role="status">
+                {{ ownership.is_overdue ? 'Response was due' : 'Response by' }} <b>{{ dateTime(ownership.response_by) }}</b>
+              </p>
+              <p v-else-if="ownership.state === 'awaiting_response'" class="mt-3 text-xs text-muted">No response-by time is recorded for this request.</p>
+              <p v-else-if="ownership.state === 'unmatched'" class="mt-3 text-xs text-muted">No response-by time applies until a manager is assigned.</p>
+              <p v-if="ownership.has_manager && q.assigned_manager?.verification_detail" class="mt-2 text-xs text-muted">{{ [q.assigned_manager.verification_detail, q.assigned_manager.trust_signal?.text].filter(Boolean).join(' · ') }}</p>
             </section>
-            <section v-if="extra?.payment" class="app-surface p-5">
+            <section v-if="extra?.payment" class="app-surface role-info-card p-5" :class="{ 'app-surface-success': paymentSuccessful }">
               <h2 class="mb-3 font-bold text-ink">Payment</h2>
               <p v-if="q.artwork?.payment_block_reason" class="mb-3 text-sm text-danger">{{ q.artwork.payment_block_reason }}</p>
               <MpesaPayment :payment-id="extra.payment.id" :amount="response.total" @paid="reload" />
             </section>
-            <section v-if="q.managed_job" class="app-surface p-5">
+            <section v-if="q.managed_job" class="app-surface role-info-card p-5" :class="{ 'app-surface-success': managedJobCompleted }">
               <p class="text-sm text-ink">Job {{ q.managed_job.managed_reference }} is in progress.</p>
               <NuxtLink :to="`/buyer/jobs/${q.managed_job.id}`" class="btn btn-primary mt-3 w-full">Track this job</NuxtLink>
             </section>

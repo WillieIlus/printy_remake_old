@@ -21,6 +21,7 @@ export default defineNuxtConfig({
   // Signed-in screens have nothing to prerender, and the old /sign-in addresses must keep their
   // query string, so the host serves all of these from 200.html.
   nitro: {
+    experimental: { websocket: true },
     prerender: {
       routes: ['/terms', '/privacy', '/help', '/legal', '/join/manager'],
       ignore: ['/buyer', '/manager', '/printer', '/admin', '/api', '/media', '/sign-in', '/sign-up', '/notifications'],

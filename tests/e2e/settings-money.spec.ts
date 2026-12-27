@@ -1,19 +1,31 @@
 import { expect, test } from '@playwright/test'
 import { signIn } from './helpers'
 
-test('a phone number is saved after the code from the SMS', async ({ page }) => {
+test('a missing phone can be added and verified with the local fake', async ({ page }) => {
   const posted = await signIn(page, 'buyer', {
-    'profiles/me/phone/': { detail: 'We sent a code to 254712345678.' },
+    'profiles/me/phone/': { detail: 'Local test mode: the code was queued, but no SMS was sent.', local_fake: true, code_debug: '123456' },
     'profiles/me/phone/verify/': { phone: '254712345678', is_phone_verified: true },
   })
   await page.goto('/buyer/settings')
-  await page.getByRole('button', { name: 'Add a phone number' }).click()
+  await page.getByRole('button', { name: 'Add and verify a phone number' }).click()
   await page.getByLabel('Phone number').fill('0712345678')
-  await page.getByRole('button', { name: 'Send code' }).click()
-  await page.getByLabel('Code sent to 0712345678').fill('123456')
+  await page.getByRole('button', { name: 'Request code' }).click()
+  await expect(page.getByText('Local fake: no SMS was sent.')).toBeVisible()
+  await page.getByLabel('Local test code').fill('123456')
   await page.getByRole('button', { name: 'Confirm', exact: true }).click()
   await expect(page.getByText('Phone number confirmed.')).toBeVisible()
+  expect(posted['profiles/me/phone/']).toEqual({ phone: '0712345678' })
   expect(posted['profiles/me/phone/verify/']).toEqual({ phone: '0712345678', code: '123456' })
+})
+
+test('a legacy saved but unverified phone has a distinct verify path', async ({ page }) => {
+  await signIn(page, 'buyer', {
+    'auth/me/': { id: 1, name: 'Amina Otieno', role: 'client', roles: ['client'], phone: '0712345678', is_phone_verified: false },
+  })
+  await page.goto('/buyer/settings')
+  await expect(page.getByText('not verified', { exact: false }).first()).toBeVisible()
+  await page.getByRole('button', { name: 'Verify this number' }).click()
+  await expect(page.getByLabel('Phone number')).toHaveValue('0712345678')
 })
 
 const quote = { id: 5, code: 'QR-5', client_name: 'Amina', client_total: '3589.00', production_cost: '2871.00', gross_margin: '718.00', status: 'quoted' }

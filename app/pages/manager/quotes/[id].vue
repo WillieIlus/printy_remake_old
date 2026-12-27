@@ -20,7 +20,11 @@ const speed = ref('standard')
 // Older versions of printy_api do not send this.
 const asked = computed<any>(() => q.value?.client_request || {})
 const quantity = ref<number | null>(null)
-watch(() => asked.value.quantity, (n) => { quantity.value = n || null }, { immediate: true })
+const quantityEdited = ref(false)
+watch(() => asked.value.quantity, (n) => {
+  // Live reloads must not erase a manager's unsaved quantity draft.
+  if (!quantityEdited.value) quantity.value = n || null
+}, { immediate: true })
 const newQuantity = computed(() => (quantity.value && quantity.value !== asked.value.quantity ? { quantity: quantity.value } : {}))
 // Prices belong to one quantity. A new one has to be priced again.
 watch(quantity, () => { options.value = null; prepared.value = null })
@@ -85,22 +89,22 @@ async function artwork(action: 'approve' | 'manager_holds' | 'request_changes') 
     <DataState :loading="detail.loading.value" :error="detail.error.value" @retry="reload">
       <template v-if="q">
         <PageHeader back="/manager/quotes" :kicker="q.code" :title="card.data.value?.spec?.summary || words(q.product) || 'Print request'" :subtitle="`Client: ${q.client_name || q.customer_name}`"><StatusBadge v-bind="quoteStatus(q)" /></PageHeader>
-        <section v-if="q.ticket?.stages" class="app-surface mb-5 p-5"><StageList :stages="q.ticket.stages" /></section>
+        <section v-if="q.ticket?.stages" class="app-surface role-info-card mb-5 p-5"><StageList :stages="q.ticket.stages" /></section>
         <div class="grid items-start gap-5 lg:grid-cols-[minmax(0,1.4fr)_minmax(280px,1fr)]">
           <div class="space-y-5">
-            <section v-if="asked.speed || asked.delivery_location || asked.notes" class="app-surface p-5">
+            <section v-if="asked.speed || asked.delivery_location || asked.notes" class="app-surface role-info-card p-5">
               <h2 class="font-bold text-ink">What the client asked for</h2>
-              <dl class="mt-3 grid gap-x-8 gap-y-2 text-sm sm:grid-cols-2">
+              <dl class="role-display mt-3 grid gap-x-8 gap-y-2 rounded-lg p-3 text-sm sm:grid-cols-2">
                 <div v-if="asked.speed" class="flex justify-between gap-3"><dt class="text-muted">Speed</dt><dd class="font-bold text-ink">{{ words(asked.speed) }}</dd></div>
                 <div v-if="asked.delivery_location" class="flex justify-between gap-3"><dt class="text-muted">Delivery area</dt><dd class="text-right text-ink">{{ asked.delivery_location }}</dd></div>
                 <div v-if="asked.notes" class="sm:col-span-2"><dt class="text-muted">Notes</dt><dd class="whitespace-pre-line text-ink">{{ asked.notes }}</dd></div>
               </dl>
             </section>
-            <section v-if="canPrice" class="app-surface p-5">
+            <section v-if="canPrice" class="app-surface role-info-card p-5">
               <div class="flex flex-wrap items-center justify-between gap-3"><h2 class="font-bold text-ink">Price this request</h2><button type="button" class="btn btn-secondary" :disabled="busy" @click="findPrices">{{ options ? 'Refresh prices' : 'Find production prices' }}</button></div>
               <div v-if="asked.quantity" class="mt-3 flex flex-wrap items-center gap-3">
                 <label class="label mb-0" for="qty">Quantity</label>
-                <input id="qty" v-model.number="quantity" type="number" min="1" class="field w-32!">
+                <input id="qty" v-model.number="quantity" type="number" min="1" class="field w-32!" @input="quantityEdited = true">
                 <span v-if="quantity && quantity !== asked.quantity" class="text-sm text-muted">The order is for {{ asked.quantity }}. It changes to {{ quantity }} when you send the new price.</span>
               </div>
               <p v-if="options && !options.length" class="mt-3 text-sm text-muted">No print shop can price this yet.<span v-if="missing.length"> Missing: {{ missing.join(', ') }}.</span></p>
@@ -116,7 +120,7 @@ async function artwork(action: 'approve' | 'manager_holds' | 'request_changes') 
                 </div>
                 <button class="btn btn-primary" :disabled="busy || !shopId">Prepare quote</button>
               </form>
-              <dl v-if="prepared" class="mt-4 space-y-1 rounded-lg bg-canvas p-4 text-sm">
+              <dl v-if="prepared" class="role-display mt-4 space-y-1 rounded-lg p-4 text-sm">
                 <!-- Older versions of printy_api send only the cost and the markup, not what each side is paid. -->
                 <div class="flex justify-between"><dt>{{ prepared.printer_payout ? 'Printer gets' : 'Printer total' }}</dt><dd>{{ money(prepared.printer_payout ?? prepared.printer_total) }}</dd></div>
                 <div class="flex justify-between"><dt>{{ prepared.manager_payout ? 'You get' : 'Your markup' }}</dt><dd>{{ money(prepared.manager_payout ?? prepared.markup_amount) }}</dd></div>
@@ -136,12 +140,12 @@ async function artwork(action: 'approve' | 'manager_holds' | 'request_changes') 
               </dl>
               <button v-else-if="['draft', 'pending'].includes(response?.status)" type="button" class="btn btn-primary mt-4" :disabled="busy" @click="send">Send prepared quote ({{ money(response.total) }})</button>
             </section>
-            <section v-if="sent?.claim_token || sent?.client_invite_token" class="app-surface p-5">
+            <section v-if="sent?.claim_token || sent?.client_invite_token" class="app-surface role-info-card p-5">
               <h2 class="font-bold text-ink">Client has no account yet</h2>
               <p class="mt-2 break-all text-sm text-muted">Share this link so they can set a password: <NuxtLink :to="`/client-invite?token=${sent.client_invite_token || sent.claim_token}`" class="text-action underline">/client-invite?token={{ sent.client_invite_token || sent.claim_token }}</NuxtLink></p>
             </section>
             <QuoteMessages v-if="response && (response.conversation?.length || shareable)" :quote="q" role="manager" @sent="detail.reload" />
-            <section class="app-surface p-5">
+            <section class="app-surface role-info-card p-5">
               <h2 class="font-bold text-ink">Artwork</h2>
               <p class="mt-2 text-sm text-muted">{{ q.artwork?.approved ? 'Approved.' : q.artwork?.reference || words(q.artwork?.review?.state || q.artwork?.state) }}</p>
               <ul class="mt-2 text-sm"><li v-for="a in q.attachments" :key="a.id"><a :href="fileUrl(a.file_url || a.download_url || a.file)" class="text-action underline">{{ a.name || a.original_filename || 'Attached file' }}</a></li></ul>
@@ -157,7 +161,7 @@ async function artwork(action: 'approve' | 'manager_holds' | 'request_changes') 
           </div>
           <aside class="space-y-5">
             <ClientLink v-if="q.client_phone" :request-id="id" />
-            <section v-if="shareable" class="app-surface p-5">
+            <section v-if="shareable" class="app-surface role-info-card p-5">
               <h2 class="font-bold text-ink">Share this quote</h2>
               <button type="button" class="btn btn-secondary mt-3" :disabled="busy" @click="createShare">{{ share ? 'Create a new link' : 'Create share link' }}</button>
               <template v-if="share">
@@ -166,9 +170,9 @@ async function artwork(action: 'approve' | 'manager_holds' | 'request_changes') 
                 <button type="button" class="btn btn-quiet mt-2" @click="copyShare">Copy message</button>
               </template>
             </section>
-            <section class="app-surface p-5">
+            <section class="app-surface role-info-card p-5">
               <h2 class="font-bold text-ink">Money</h2>
-              <dl class="mt-3 space-y-1 text-sm">
+              <dl class="role-display mt-3 space-y-1 rounded-lg p-3 text-sm">
                 <div class="flex justify-between"><dt class="text-muted">Client total</dt><dd class="font-bold text-ink">{{ money(q.client_total) }}</dd></div>
                 <template v-if="q.printer_payout">
                   <div class="flex justify-between"><dt class="text-muted">Printer gets</dt><dd>{{ money(q.printer_payout) }}</dd></div>
@@ -182,7 +186,7 @@ async function artwork(action: 'approve' | 'manager_holds' | 'request_changes') 
               </dl>
               <NuxtLink v-if="q.managed_job" :to="`/manager/jobs/${q.managed_job.id}`" class="btn btn-primary mt-4 w-full">Open job</NuxtLink>
             </section>
-            <section v-if="canPrice" class="app-surface p-5">
+            <section v-if="canPrice" class="app-surface role-info-card p-5">
               <details><summary class="cursor-pointer text-sm text-muted">Decline this request</summary>
                 <form class="mt-2 space-y-2" @submit.prevent="decline"><input v-model="declineReason" class="field" aria-label="Reason for declining" placeholder="Reason shown to client" required><button class="btn btn-danger" :disabled="busy">Decline</button></form>
               </details>

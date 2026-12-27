@@ -1,0 +1,1070 @@
+diff --git a/accounts/presence.py b/accounts/presence.py
+index c753664..6af3c1a 100644
+--- a/accounts/presence.py
++++ b/accounts/presence.py
+@@ -1,9 +1,9 @@
+ """Who is on Printy right now.
+ 
+ Kept in the shared cache only: no table, no migration, nothing to clean up. An
+-open Printy tab polls ``/api/me/changes/`` every few seconds, and that request
+-marks the person as here. Losing the cache just means everyone looks away until
+-their next poll.
++open SSE connection heartbeats while the tab is visible; closing it records an
++explicit offline transition. Losing the cache just means everyone looks away
++until their next connection or heartbeat.
+ """
+ 
+ from __future__ import annotations
+@@ -21,9 +21,30 @@ def _key(user_id) -> str:
+     return f"presence:{user_id}"
+ 
+ 
++def _offline_key(user_id) -> str:
++    return f"presence:offline:{user_id}"
++
++
+ def touch(user) -> None:
+     if getattr(user, "pk", None):
+         cache.set(_key(user.pk), timezone.now().isoformat(), _KEEP_SECONDS)
++        cache.delete(_offline_key(user.pk))
++
++
++def mark_offline(user) -> None:
++    """Record a deliberate disconnect without erasing the last-seen time."""
++    if getattr(user, "pk", None):
++        cache.set(_offline_key(user.pk), timezone.now().isoformat(), _KEEP_SECONDS)
++
++
++def offline(user_ids) -> dict[int, object]:
++    ids = {int(user_id) for user_id in user_ids if user_id}
++    found = cache.get_many([_offline_key(user_id) for user_id in ids])
++    return {
++        user_id: datetime.fromisoformat(found[_offline_key(user_id)])
++        for user_id in ids
++        if _offline_key(user_id) in found
++    }
+ 
+ 
+ def last_seen(user_ids) -> dict[int, datetime]:
+@@ -37,5 +58,7 @@ def last_seen(user_ids) -> dict[int, datetime]:
+     }
+ 
+ 
+-def is_online(seen_at) -> bool:
+-    return seen_at is not None and (timezone.now() - seen_at).total_seconds() <= ONLINE_SECONDS
++def is_online(seen_at, offline_at=None) -> bool:
++    if seen_at is None or (offline_at is not None and offline_at >= seen_at):
++        return False
++    return (timezone.now() - seen_at).total_seconds() <= ONLINE_SECONDS
+diff --git a/api/chat_views.py b/api/chat_views.py
+index d61b933..4938145 100644
+--- a/api/chat_views.py
++++ b/api/chat_views.py
+@@ -12,7 +12,7 @@ from rest_framework.permissions import IsAuthenticated
+ from rest_framework.response import Response
+ from rest_framework.views import APIView
+ 
+-from accounts.presence import is_online, last_seen, touch
++from accounts.presence import is_online, last_seen, offline, touch
+ from accounts.services.client_visibility import client_first_name, manager_can_see_client_identity
+ from common.media import absolute_media_url
+ from jobs.messaging import AUDIENCE_CLIENT, AUDIENCE_PRINTER, manager_for_job, printer_for_job
+@@ -94,7 +94,9 @@ class MeContactsView(APIView):
+             .values_list("quote_request_id")
+             .annotate(Count("id"))
+         )
+-        seen = last_seen(person.pk for person, _ in people.values() if person is not None)
++        person_ids = [person.pk for person, _ in people.values() if person is not None]
++        seen = last_seen(person_ids)
++        offline_at = offline(person_ids)
+         contacts = {}
+         for key, (person, known) in people.items():
+             if person is None:
+@@ -105,7 +107,7 @@ class MeContactsView(APIView):
+                 # A manager sees the first name only, and no photo, until the client has paid.
+                 "name": (getattr(person, "name", "") or "") if known else client_first_name(person),
+                 "avatar_url": (absolute_media_url(request, getattr(profile, "avatar", "")) or "") if known else "",
+-                "online": is_online(seen_at),
++                "online": is_online(seen_at, offline_at.get(person.pk)),
+                 "last_seen_at": seen_at,
+                 # Job conversations carry their own count in managed-jobs/<id>/messages/.
+                 "unread": unread.get(int(key.split(":")[1]), 0) if key.startswith("quote:") else None,
+diff --git a/api/realtime_views.py b/api/realtime_views.py
+new file mode 100644
+index 0000000..793efdc
+--- /dev/null
++++ b/api/realtime_views.py
+@@ -0,0 +1,230 @@
++"""Authenticated SSE events and short-lived typing indicators."""
++from __future__ import annotations
++
++import json
++import re
++import time
++from datetime import timedelta
++
++from django.conf import settings
++from django.core.cache import cache
++from django.core.exceptions import ValidationError
++from django.http import StreamingHttpResponse
++from django.utils import timezone
++from rest_framework import status
++from rest_framework.exceptions import PermissionDenied
++from rest_framework.permissions import IsAuthenticated
++from rest_framework.response import Response
++from rest_framework.throttling import SimpleRateThrottle
++from rest_framework.views import APIView
++
++from accounts.presence import mark_offline, touch
++from accounts.services.system_accounts import is_system_account
++from api.chat_views import request_client, request_manager
++from common import realtime
++from common.throttling import TrustedIdentMixin
++from jobs.messaging import (
++    ADMIN,
++    AUDIENCE_CLIENT,
++    AUDIENCE_PRINTER,
++    CLIENT,
++    MANAGER,
++    PRINTER,
++    job_for_user,
++    message_recipient_for,
++    viewer_role_for_job,
++)
++from jobs.models import ManagedJob
++from notifications.models import Notification
++from quotes.models import QuoteRequest
++
++
++class RealtimeTypingThrottle(TrustedIdentMixin, SimpleRateThrottle):
++    scope = "realtime_typing"
++
++    def get_cache_key(self, request, view):
++        user = getattr(request, "user", None)
++        ident = f"user:{user.pk}" if user is not None and user.is_authenticated else f"ip:{self.get_ident(request)}"
++        return self.cache_format % {"scope": self.scope, "ident": ident}
++
++
++def _ready_payload(user) -> dict:
++    base = Notification.objects.filter(user=user)
++    return {
++        "cursor": base.order_by("-id").values_list("id", flat=True).first() or 0,
++        "unread_count": base.filter(read_at__isnull=True).count(),
++    }
++
++
++def _error_event(detail: str) -> str:
++    return realtime.sse_event(
++        {"id": realtime._event_id(), "type": "error", "data": {"detail": detail}},
++        event="error",
++    )
++
++
++def _stream(user):
++    """Yield SSE frames until the browser disconnects or Redis fails."""
++    client = realtime._redis_client()
++    if client is None:
++        yield _error_event("Real-time events are not configured.")
++        return
++    pubsub = None
++    connection_id = realtime._event_id()
++    try:
++        pubsub = client.pubsub(ignore_subscribe_messages=True)
++        pubsub.subscribe(realtime.user_channel(user.pk), realtime.PRESENCE_CHANNEL)
++        realtime.register_connection(user.pk, connection_id)
++        touch(user)
++        realtime.publish_presence_changed()
++        yield realtime.ready_event(_ready_payload(user))
++        last_heartbeat = time.monotonic()
++        heartbeat_seconds = max(1, int(getattr(settings, "REALTIME_HEARTBEAT_SECONDS", 20)))
++        while True:
++            try:
++                message = pubsub.get_message(ignore_subscribe_messages=True, timeout=1)
++            except Exception as exc:
++                yield _error_event(f"Real-time connection interrupted: {exc}")
++                break
++            if message and message.get("type") == "message":
++                try:
++                    envelope = json.loads(message["data"])
++                except (TypeError, ValueError):
++                    continue
++                yield realtime.sse_event(envelope)
++            if time.monotonic() - last_heartbeat >= heartbeat_seconds:
++                realtime.renew_connection(user.pk, connection_id)
++                touch(user)
++                yield ": heartbeat\n\n"
++                last_heartbeat = time.monotonic()
++    except Exception as exc:
++        yield _error_event(f"Real-time connection failed: {exc}")
++    finally:
++        if pubsub is not None:
++            try:
++                pubsub.close()
++            except Exception:
++                pass
++        remaining = realtime.unregister_connection(user.pk, connection_id)
++        if remaining == 0:
++            mark_offline(user)
++            realtime.publish_presence_changed()
++        elif remaining is not None:
++            # Another tab is still connected; keep this user present.
++            touch(user)
++
++
++class MeEventsView(APIView):
++    permission_classes = [IsAuthenticated]
++
++    def get(self, request):
++        if not realtime.realtime_configured():
++            return Response(
++                {"detail": "Real-time events are not configured. Use the changes feed."},
++                status=status.HTTP_503_SERVICE_UNAVAILABLE,
++            )
++        response = StreamingHttpResponse(_stream(request.user), content_type="text/event-stream")
++        response["Cache-Control"] = "no-cache"
++        response["X-Accel-Buffering"] = "no"
++        response["Connection"] = "keep-alive"
++        return response
++
++
++def _job_typing_recipients(chat_key: str, user):
++    match = re.fullmatch(r"job:(\d+):(client|printer)", chat_key)
++    if not match:
++        return None
++    try:
++        job = job_for_user(int(match.group(1)), user)
++    except (PermissionDenied, ManagedJob.DoesNotExist):
++        return None
++    role = viewer_role_for_job(job, user)
++    if role not in {CLIENT, MANAGER, PRINTER}:
++        return None
++    audience = match.group(2)
++    if role == CLIENT and audience != AUDIENCE_CLIENT:
++        return None
++    if role == PRINTER and audience != AUDIENCE_PRINTER:
++        return None
++    try:
++        recipient, _role = message_recipient_for(job, role, audience)
++    except ValidationError:
++        return None
++    return [recipient] if recipient is not None and recipient.pk != user.pk else []
++
++
++def _quote_typing_recipients(chat_key: str, user):
++    match = re.fullmatch(r"quote:(\d+)", chat_key)
++    if not match:
++        return None
++    quote_request = (
++        QuoteRequest.objects.select_related(
++            "created_by", "on_behalf_of", "assigned_manager", "created_by_manager"
++        ).filter(pk=int(match.group(1))).first()
++    )
++    if quote_request is None or user.is_staff or user.is_superuser:
++        return None
++    # Match me/contacts/: a quote chat has a client and a manager. In
++    # particular, do not send typing metadata to a shop owner who is not part
++    # of that conversation.
++    client = request_client(quote_request)
++    manager = request_manager(quote_request)
++    people = {person.pk: person for person in (client, manager) if person is not None}
++    if user.pk not in people:
++        return None
++    return [
++        person for person_id, person in people.items()
++        if person_id != user.pk and not is_system_account(person)
++    ]
++
++
++def typing_recipients(chat_key: str, user):
++    if chat_key.startswith("job:"):
++        return _job_typing_recipients(chat_key, user)
++    if chat_key.startswith("quote:"):
++        return _quote_typing_recipients(chat_key, user)
++    return None
++
++
++def _boolean(value) -> bool:
++    if isinstance(value, str):
++        return value.strip().lower() in {"1", "true", "yes", "on"}
++    return bool(value)
++
++
++class MeTypingView(APIView):
++    permission_classes = [IsAuthenticated]
++    throttle_classes = [RealtimeTypingThrottle]
++
++    def post(self, request):
++        chat_key = str(request.data.get("chat_key") or "").strip()
++        typing = _boolean(request.data.get("typing", request.data.get("is_typing", False)))
++        recipients = typing_recipients(chat_key, request.user)
++        if recipients is None:
++            return Response({"detail": "Conversation not found."}, status=status.HTTP_404_NOT_FOUND)
++        touch(request.user)
++        expires_at = timezone.now() + timedelta(seconds=5)
++        state_key = f"realtime:typing:{chat_key}:{request.user.pk}"
++        if typing:
++            cache.set(state_key, expires_at.isoformat(), timeout=6)
++            # A keystroke burst is one indicator, not one event per character.
++            if not cache.add(f"{state_key}:event", 1, timeout=2):
++                return Response({"typing": True, "expires_at": expires_at.isoformat()})
++        else:
++            cache.delete(state_key)
++            cache.delete(f"{state_key}:event")
++        realtime.publish_to_users(
++            [person.pk for person in recipients],
++            "typing",
++            {
++                "chat_key": chat_key,
++                "sender_id": request.user.pk,
++                "typing": typing,
++                "expires_at": expires_at.isoformat(),
++            },
++            idempotency_key=f"typing:{chat_key}:{request.user.pk}:{typing}:{expires_at.isoformat()}",
++        )
++        return Response({"typing": typing, "expires_at": expires_at.isoformat()})
++
++
++__all__ = ["MeEventsView", "MeTypingView", "RealtimeTypingThrottle", "typing_recipients"]
+diff --git a/api/test_realtime.py b/api/test_realtime.py
+new file mode 100644
+index 0000000..b7be7c5
+--- /dev/null
++++ b/api/test_realtime.py
+@@ -0,0 +1,203 @@
++import json
++from unittest.mock import patch
++from uuid import uuid4
++
++from django.core.cache import cache
++from django.test import TestCase, override_settings
++from django.utils import timezone
++from rest_framework.test import APIClient
++
++from accounts.models import User, UserProfile
++from accounts.presence import is_online, last_seen, mark_offline, offline, touch
++from common import realtime
++from quotes.models import QuoteRequest, QuoteRequestMessage
++from shops.models import Shop
++
++
++@override_settings(PASSWORD_HASHERS=["django.contrib.auth.hashers.MD5PasswordHasher"])
++class RealtimeTests(TestCase):
++    def setUp(self):
++        cache.clear()
++        self.client_user = User.objects.create_user(
++            email="realtime-client@example.com", password="pass12345", role=User.Role.CLIENT
++        )
++        self.manager = User.objects.create_user(
++            email="realtime-manager@example.com", password="pass12345", role=User.Role.PARTNER,
++            partner_profile_enabled=True,
++        )
++        UserProfile.objects.create(user=self.manager)
++        self.quote_request = QuoteRequest.objects.create(
++            created_by=self.client_user,
++            assigned_manager=self.manager,
++            customer_name="Realtime Client",
++            customer_email=self.client_user.email,
++            request_snapshot={},
++        )
++        self.api = APIClient()
++        self.api.force_authenticate(self.client_user)
++        self.api.defaults["HTTP_HOST"] = "localhost"
++
++    def test_sse_frame_contains_id_event_and_json_data(self):
++        frame = realtime.sse_event({"id": "event-1", "type": "message", "data": {"message_id": 7}})
++        self.assertTrue(frame.startswith("id: event-1\nevent: realtime\ndata: "))
++        payload = json.loads(frame.split("data: ", 1)[1])
++        self.assertEqual(payload["data"]["message_id"], 7)
++        self.assertTrue(frame.endswith("\n\n"))
++
++    def test_shared_idempotency_marker_prevents_duplicate_publish(self):
++        class FakeRedis:
++            def __init__(self):
++                self.published = []
++
++            def publish(self, channel, payload):
++                self.published.append((channel, payload))
++
++        fake = FakeRedis()
++        key = f"test:{uuid4().hex}"
++        with patch("common.realtime._redis_client", return_value=fake):
++            first = realtime.publish_to_users(
++                [self.manager.pk], "notification", {"notification_id": 1}, idempotency_key=key,
++            )
++            second = realtime.publish_to_users(
++                [self.manager.pk], "notification", {"notification_id": 1}, idempotency_key=key,
++            )
++        self.assertIsNotNone(first)
++        self.assertIsNone(second)
++        self.assertEqual(len(fake.published), 1)
++        self.assertEqual(fake.published[0][0], realtime.user_channel(self.manager.pk))
++
++    def test_redis_outage_does_not_consume_the_idempotency_marker(self):
++        class FakeRedis:
++            def __init__(self):
++                self.published = []
++
++            def publish(self, channel, payload):
++                self.published.append((channel, payload))
++
++        key = f"test:retry:{uuid4().hex}"
++        with patch("common.realtime._redis_client", return_value=None):
++            realtime.publish_to_users([self.manager.pk], "notification", {"notification_id": 1}, idempotency_key=key)
++        fake = FakeRedis()
++        with patch("common.realtime._redis_client", return_value=fake):
++            realtime.publish_to_users([self.manager.pk], "notification", {"notification_id": 1}, idempotency_key=key)
++        self.assertEqual(len(fake.published), 1)
++
++    def test_cache_failure_does_not_block_event_publication(self):
++        class FakeRedis:
++            def __init__(self):
++                self.published = []
++
++            def publish(self, channel, payload):
++                self.published.append((channel, payload))
++
++        fake = FakeRedis()
++        with patch("common.realtime.cache.add", side_effect=RuntimeError("cache down")), patch("common.realtime._redis_client", return_value=fake):
++            envelope = realtime.publish_to_users([self.manager.pk], "notification", {"notification_id": 1})
++        self.assertIsNotNone(envelope)
++        self.assertEqual(len(fake.published), 1)
++
++    def test_typing_is_authorized_and_sent_only_to_the_other_participant(self):
++        with patch("api.realtime_views.realtime.publish_to_users") as publish:
++            response = self.api.post(
++                "/api/me/typing/",
++                {"chat_key": f"quote:{self.quote_request.pk}", "typing": True},
++                format="json",
++            )
++        self.assertEqual(response.status_code, 200, response.content)
++        publish.assert_called_once()
++        self.assertEqual(publish.call_args.args[0], [self.manager.pk])
++        self.assertEqual(publish.call_args.args[1], "typing")
++        self.assertEqual(publish.call_args.args[2]["chat_key"], f"quote:{self.quote_request.pk}")
++        self.assertTrue(publish.call_args.args[2]["typing"])
++
++    def test_quote_typing_excludes_a_shop_owner_outside_the_chat(self):
++        printer = User.objects.create_user(
++            email="realtime-printer@example.com", password="pass12345", role=User.Role.PRODUCTION
++        )
++        self.quote_request.shop = Shop.objects.create(
++            owner=printer, name="Realtime Press", slug="realtime-press", is_active=True
++        )
++        self.quote_request.save(update_fields=["shop", "updated_at"])
++        with patch("api.realtime_views.realtime.publish_to_users") as publish:
++            response = self.api.post(
++                "/api/me/typing/",
++                {"chat_key": f"quote:{self.quote_request.pk}", "typing": True},
++                format="json",
++            )
++        self.assertEqual(response.status_code, 200, response.content)
++        self.assertEqual(publish.call_args.args[0], [self.manager.pk])
++
++    def test_outsider_cannot_send_typing_for_a_quote(self):
++        outsider = User.objects.create_user(
++            email="realtime-outsider@example.com", password="pass12345", role=User.Role.CLIENT
++        )
++        self.api.force_authenticate(outsider)
++        with patch("api.realtime_views.realtime.publish_to_users") as publish:
++            response = self.api.post(
++                "/api/me/typing/",
++                {"chat_key": f"quote:{self.quote_request.pk}", "typing": True},
++                format="json",
++            )
++        self.assertEqual(response.status_code, 404)
++        publish.assert_not_called()
++
++    def test_read_receipt_is_sent_to_sender_without_message_body(self):
++        message = QuoteRequestMessage.objects.create(
++            quote_request=self.quote_request,
++            sender=self.manager,
++            recipient=self.client_user,
++            sender_role=QuoteRequestMessage.SenderRole.MANAGER,
++            recipient_role=QuoteRequestMessage.RecipientRole.CLIENT,
++            message_type=QuoteRequestMessage.MessageType.QUOTE_CONVERSATION,
++            body="Private message body",
++            read_at=timezone.now(),
++        )
++        with patch("common.realtime.publish_to_users", return_value={"id": "read-event"}) as publish:
++            envelopes = realtime.publish_read_receipt([message.pk], self.client_user.pk)
++        self.assertEqual(len(envelopes), 1)
++        self.assertEqual(publish.call_args.args[0], [self.manager.pk])
++        payload = publish.call_args.args[2]
++        self.assertEqual(payload["message_ids"], [message.pk])
++        self.assertEqual(payload["chat_key"], f"quote:{self.quote_request.pk}")
++        self.assertNotIn("body", payload)
++
++    def test_batched_read_receipt_has_one_dedupe_key_per_sender(self):
++        other_manager = User.objects.create_user(
++            email="realtime-other-manager@example.com", password="pass12345", role=User.Role.PARTNER
++        )
++        messages = [
++            QuoteRequestMessage.objects.create(
++                quote_request=self.quote_request,
++                sender=sender,
++                recipient=self.client_user,
++                sender_role=QuoteRequestMessage.SenderRole.MANAGER,
++                recipient_role=QuoteRequestMessage.RecipientRole.CLIENT,
++                message_type=QuoteRequestMessage.MessageType.QUOTE_CONVERSATION,
++                body=f"Private message from {sender.pk}",
++                read_at=timezone.now(),
++            )
++            for sender in (self.manager, other_manager)
++        ]
++        with patch("common.realtime.publish_to_users", return_value={"id": "read-event"}) as publish:
++            envelopes = realtime.publish_read_receipt([message.pk for message in messages], self.client_user.pk)
++        self.assertEqual(len(envelopes), 2)
++        self.assertEqual(publish.call_count, 2)
++        keys = [call.kwargs["idempotency_key"] for call in publish.call_args_list]
++        self.assertEqual(len(set(keys)), 2)
++        for call in publish.call_args_list:
++            self.assertNotIn("body", call.args[2])
++
++    def test_explicit_offline_overrides_recent_presence_but_touch_restores_it(self):
++        touch(self.manager)
++        seen = last_seen([self.manager.pk])[self.manager.pk]
++        self.assertTrue(is_online(seen))
++        mark_offline(self.manager)
++        offline_at = offline([self.manager.pk])[self.manager.pk]
++        self.assertFalse(is_online(seen, offline_at))
++        touch(self.manager)
++        self.assertTrue(is_online(last_seen([self.manager.pk])[self.manager.pk], offline([self.manager.pk]).get(self.manager.pk)))
++
++    def test_sse_endpoint_is_explicit_when_redis_is_not_configured(self):
++        with override_settings(REDIS_URL=""):
++            response = self.api.get("/api/me/events/")
++        self.assertEqual(response.status_code, 503)
+diff --git a/api/urls.py b/api/urls.py
+index d76d9fd..b453b7c 100644
+--- a/api/urls.py
++++ b/api/urls.py
+@@ -4,7 +4,7 @@ API URL configuration with DRF routers.
+ from django.urls import path, include
+ from rest_framework.routers import DefaultRouter
+ 
+-from . import account_admin_views, admin_desk_views, admin_ops_views, attention_views, changes_views, chat_views, dashboard_views, job_messaging_views, manager_assignment_views, manager_money_views, manager_quote_views, manager_views, payment_views, phone_views, pricing_views, public_matching_views, quote_views, speed_views, timeline_views, views, workflow_views
++from . import account_admin_views, admin_desk_views, admin_ops_views, attention_views, changes_views, chat_views, dashboard_views, job_messaging_views, manager_assignment_views, manager_money_views, manager_quote_views, manager_views, payment_views, phone_views, pricing_views, public_matching_views, quote_views, realtime_views, speed_views, timeline_views, views, workflow_views
+ from .workflow_views import GuestQuoteRequestView
+ from .seo_views import (
+     SEOProductDetailView,
+@@ -479,6 +479,8 @@ urlpatterns = [
+     path("profiles/<int:pk>/", views.ProfileDetailView.as_view(), name="profile-detail"),
+     path("me/attention/", attention_views.AttentionCountsView.as_view(), name="me-attention"),
+     path("me/changes/", changes_views.MeChangesView.as_view(), name="me-changes"),
++    path("me/events/", realtime_views.MeEventsView.as_view(), name="me-events"),
++    path("me/typing/", realtime_views.MeTypingView.as_view(), name="me-typing"),
+     path("me/contacts/", chat_views.MeContactsView.as_view(), name="me-contacts"),
+     path("quote-requests/<int:pk>/messages/read/", chat_views.QuoteMessagesReadView.as_view(), name="quote-request-messages-read"),
+     path("me/notifications/", include(notifications_router.urls)),
+diff --git a/common/realtime.py b/common/realtime.py
+new file mode 100644
+index 0000000..4c4cab5
+--- /dev/null
++++ b/common/realtime.py
+@@ -0,0 +1,357 @@
++"""Redis-backed, idempotent events for the browser's real-time connection.
++
++The database remains authoritative.  Events contain identifiers and timestamps,
++not message bodies or a second privacy projection.  Redis pub/sub lets every
++Gunicorn worker deliver an event to the worker holding an SSE connection; the
++shared Django cache supplies the idempotency marker and typing/presence state.
++"""
++from __future__ import annotations
++
++import hashlib
++import json
++import logging
++import uuid
++from collections import defaultdict
++from collections.abc import Iterable
++from typing import Any
++
++from django.conf import settings
++from django.core.cache import cache
++from django.db import transaction
++from django.utils import timezone
++
++logger = logging.getLogger(__name__)
++
++PRESENCE_CHANNEL = "printy:presence"
++_EVENT_TTL = 24 * 60 * 60
++_REDIS_CLIENT = None
++_REDIS_URL: str | None = None
++
++
++def realtime_configured() -> bool:
++    return bool(str(getattr(settings, "REDIS_URL", "") or "").strip())
++
++
++def user_channel(user_id: int) -> str:
++    return f"printy:user:{int(user_id)}"
++
++
++def _connection_key(user_id: int) -> str:
++    return f"printy:connections:{int(user_id)}"
++
++
++def _redis_client():
++    """Create the client lazily so tests and non-Redis development stay offline."""
++    global _REDIS_CLIENT, _REDIS_URL
++    url = str(getattr(settings, "REDIS_URL", "") or "").strip()
++    if not url:
++        return None
++    if _REDIS_CLIENT is None or _REDIS_URL != url:
++        import redis
++
++        _REDIS_CLIENT = redis.Redis.from_url(
++            url,
++            decode_responses=True,
++            socket_connect_timeout=2,
++            socket_timeout=2,
++        )
++        _REDIS_URL = url
++    return _REDIS_CLIENT
++
++
++def _event_id() -> str:
++    return uuid.uuid4().hex
++
++
++def register_connection(user_id: int, connection_id: str) -> int | None:
++    """Track tabs/workers holding one user's SSE connection."""
++    client = _redis_client()
++    if client is None:
++        return None
++    try:
++        key = _connection_key(user_id)
++        client.sadd(key, connection_id)
++        client.expire(key, 120)
++        return int(client.scard(key))
++    except Exception:
++        return None
++
++
++def renew_connection(user_id: int, connection_id: str) -> None:
++    client = _redis_client()
++    if client is None:
++        return
++    try:
++        key = _connection_key(user_id)
++        client.sadd(key, connection_id)
++        client.expire(key, 120)
++    except Exception:
++        pass
++
++
++def unregister_connection(user_id: int, connection_id: str) -> int | None:
++    """Return the remaining connection count, or None during a Redis outage."""
++    client = _redis_client()
++    if client is None:
++        return None
++    try:
++        key = _connection_key(user_id)
++        client.srem(key, connection_id)
++        remaining = int(client.scard(key))
++        if not remaining:
++            client.delete(key)
++        return remaining
++    except Exception:
++        return None
++
++
++def _idempotency_key(key: str) -> str:
++    digest = hashlib.sha256(str(key).encode("utf-8")).hexdigest()
++    return f"realtime:event:{digest}"
++
++
++def publish_envelope(
++    *,
++    event_type: str,
++    payload: dict[str, Any],
++    user_ids: Iterable[int] = (),
++    channel: str | None = None,
++    idempotency_key: str = "",
++) -> dict[str, Any] | None:
++    """Publish one envelope to user channels or one explicit Redis channel.
++
++    ``cache.add`` makes retries and overlapping SSE/fallback delivery harmless.
++    If Redis cannot accept the publish, the marker is released so a later retry
++    can still deliver the event.
++    """
++    event_type = str(event_type or "").strip()
++    if channel is None:
++        user_ids = list(user_ids)
++    if not event_type or (channel is None and not user_ids):
++        return None
++    marker = _idempotency_key(idempotency_key) if idempotency_key else ""
++
++    def release_marker() -> None:
++        if not marker:
++            return
++        try:
++            cache.delete(marker)
++        except Exception:
++            pass
++
++    try:
++        if marker and not cache.add(marker, _event_id(), timeout=_EVENT_TTL):
++            return None
++    except Exception as exc:
++        # A cache outage must not turn a committed chat action into an API
++        # error. Publish without the marker and let the browser dedupe it.
++        logger.warning("Realtime idempotency marker failed: %s", exc)
++        marker = ""
++    envelope = {
++        "id": _event_id(),
++        "type": event_type,
++        "data": payload,
++        "created_at": timezone.now().isoformat(),
++    }
++    try:
++        client = _redis_client()
++    except Exception as exc:
++        client = None
++        logger.warning("Realtime Redis client failed: %s", exc)
++    if client is None:
++        # Do not suppress a later retry merely because this worker had no
++        # Redis client when the event was first created.
++        release_marker()
++        return envelope
++    targets = [channel] if channel else [user_channel(user_id) for user_id in dict.fromkeys(user_ids)]
++    try:
++        encoded = json.dumps(envelope, separators=(",", ":"), ensure_ascii=False)
++        for target in targets:
++            client.publish(target, encoded)
++    except Exception as exc:  # Redis outages must not roll back a chat action.
++        release_marker()
++        logger.warning("Realtime publish failed channel=%s: %s", targets, exc)
++    return envelope
++
++
++def publish_to_users(
++    user_ids: Iterable[int],
++    event_type: str,
++    payload: dict[str, Any],
++    *,
++    idempotency_key: str = "",
++) -> dict[str, Any] | None:
++    ids = [int(user_id) for user_id in user_ids if user_id]
++    return publish_envelope(
++        event_type=event_type,
++        payload=payload,
++        user_ids=ids,
++        idempotency_key=idempotency_key,
++    )
++
++
++def publish_presence_changed() -> dict[str, Any] | None:
++    """Ask connected browsers to refresh their own authorized contact list.
++
++    The event deliberately contains no user id or presence value; it is only a
++    generic invalidation signal and does not expose who came online or offline.
++    """
++    return publish_envelope(
++        event_type="presence_changed",
++        payload={},
++        channel=PRESENCE_CHANNEL,
++    )
++
++
++def publish_notification_after_commit(notification_id: int) -> None:
++    transaction.on_commit(lambda: publish_notification(notification_id), robust=True)
++
++
++def publish_notification(notification_id: int) -> dict[str, Any] | None:
++    from notifications.models import Notification
++
++    row = Notification.objects.filter(pk=notification_id).only(
++        "id", "user_id", "object_type", "object_id", "managed_job_id",
++        "quote_request_id", "template_key", "notification_type",
++    ).first()
++    if row is None:
++        return None
++    object_type = str(row.object_type or "")
++    object_id = row.object_id
++    if not object_type:
++        object_type = "managed_job" if row.managed_job_id else "quote_request" if row.quote_request_id else ""
++    if object_id is None:
++        object_id = row.managed_job_id or row.quote_request_id
++    payload = {
++        "notification_id": row.id,
++        "object_type": object_type,
++        "object_id": object_id,
++        "managed_job_id": row.managed_job_id,
++        "quote_request_id": row.quote_request_id,
++        "event": str(row.template_key or row.notification_type or ""),
++        "unread_count": Notification.objects.filter(user_id=row.user_id, read_at__isnull=True).count(),
++    }
++    return publish_to_users(
++        [row.user_id], "notification", payload,
++        idempotency_key=f"notification:{row.id}",
++    )
++
++
++def publish_message_after_commit(message_id: int) -> None:
++    transaction.on_commit(lambda: publish_message(message_id), robust=True)
++
++
++def _message_chat(message) -> tuple[str, str]:
++    if message.managed_job_id:
++        from quotes.models import QuoteRequestMessage
++
++        audience = (
++            "printer"
++            if message.visibility == QuoteRequestMessage.JobVisibility.MANAGER_PRINTER
++            else "client"
++        )
++        return f"job:{message.managed_job_id}:{audience}", "job_message_received"
++    return f"quote:{message.quote_request_id}", "quote_message_received"
++
++
++def publish_message(message_id: int) -> dict[str, Any] | None:
++    from quotes.models import QuoteRequestMessage
++
++    row = QuoteRequestMessage.objects.filter(pk=message_id).only(
++        "id", "quote_request_id", "managed_job_id", "visibility", "sender_id",
++        "recipient_id", "created_at",
++    ).first()
++    if row is None:
++        return None
++    chat_key, event = _message_chat(row)
++    payload = {
++        "message_id": row.id,
++        "chat_key": chat_key,
++        "managed_job_id": row.managed_job_id,
++        "quote_request_id": row.quote_request_id,
++        "sender_id": row.sender_id,
++        "recipient_id": row.recipient_id,
++        "created_at": row.created_at.isoformat() if row.created_at else timezone.now().isoformat(),
++        "event": event,
++    }
++    recipients = [user_id for user_id in (row.recipient_id, row.sender_id) if user_id]
++    return publish_to_users(
++        recipients, "message", payload, idempotency_key=f"message:{row.id}",
++    )
++
++
++def publish_read_after_commit(message_ids: Iterable[int], reader_id: int | None) -> None:
++    ids = tuple(dict.fromkeys(int(message_id) for message_id in message_ids if message_id))
++    if not ids or not reader_id:
++        return
++    transaction.on_commit(
++        lambda: publish_read_receipt(ids, int(reader_id)), robust=True,
++    )
++
++
++def publish_read_receipt(message_ids: Iterable[int], reader_id: int) -> list[dict[str, Any]]:
++    """Tell each original sender which of their messages were read."""
++    from quotes.models import QuoteRequestMessage
++
++    ids = tuple(dict.fromkeys(int(message_id) for message_id in message_ids if message_id))
++    if not ids:
++        return []
++    rows = list(
++        QuoteRequestMessage.objects.filter(pk__in=ids).only(
++            "id", "sender_id", "recipient_id", "managed_job_id",
++            "quote_request_id", "visibility", "read_at",
++        )
++    )
++    groups: dict[tuple[int, str], list[int]] = defaultdict(list)
++    read_at: dict[int, str] = {}
++    for row in rows:
++        if not row.sender_id or row.sender_id == int(reader_id) or not row.read_at:
++            continue
++        chat_key, _event = _message_chat(row)
++        groups[(row.sender_id, chat_key)].append(row.id)
++        read_at[row.id] = row.read_at.isoformat()
++    envelopes = []
++    for (sender_id, chat_key), message_ids in groups.items():
++        envelope = publish_to_users(
++            [sender_id],
++            "message_read",
++            {
++                "message_ids": sorted(message_ids),
++                "chat_key": chat_key,
++                "reader_id": int(reader_id),
++                "read_at": max(read_at[message_id] for message_id in message_ids),
++            },
++            idempotency_key=f"read:{sender_id}:{reader_id}:{','.join(map(str, sorted(message_ids)))}",
++        )
++        if envelope is not None:
++            envelopes.append(envelope)
++    return envelopes
++
++
++def sse_event(envelope: dict[str, Any], *, event: str = "realtime") -> str:
++    """Format one standards-compliant server-sent event."""
++    event_id = str(envelope.get("id") or _event_id()).replace("\n", "").replace("\r", "")
++    data = json.dumps(envelope, separators=(",", ":"), ensure_ascii=False)
++    return f"id: {event_id}\nevent: {event}\ndata: {data}\n\n"
++
++
++def ready_event(payload: dict[str, Any]) -> str:
++    return f"event: ready\ndata: {json.dumps(payload, separators=(',', ':'))}\n\n"
++
++
++__all__ = [
++    "PRESENCE_CHANNEL",
++    "publish_message_after_commit",
++    "publish_notification_after_commit",
++    "publish_presence_changed",
++    "publish_read_after_commit",
++    "publish_read_receipt",
++    "publish_to_users",
++    "ready_event",
++    "realtime_configured",
++    "register_connection",
++    "renew_connection",
++    "sse_event",
++    "unregister_connection",
++    "user_channel",
++]
+diff --git a/config/settings.py b/config/settings.py
+index 0423a8d..4eb67b6 100644
+--- a/config/settings.py
++++ b/config/settings.py
+@@ -231,6 +231,9 @@ REST_FRAMEWORK = {
+         # 1.3 live changes feed: safe for 15-20s polling from several open tabs
+         # (240/min = 4/sec per user; far above 3-4/min per tab).
+         "me_changes": os.environ.get("THROTTLE_RATE_ME_CHANGES", "240/min"),
++        # Typing is ephemeral, but a held key or a broken client must not be
++        # able to publish an unbounded event stream to a conversation.
++        "realtime_typing": os.environ.get("THROTTLE_RATE_REALTIME_TYPING", "60/min"),
+     },
+ }
+ 
+@@ -246,6 +249,9 @@ REFRESH_TOKEN_DAYS = 30
+ PRINTY_MANAGER_MATCH_RETRY_MINUTES = int(os.environ.get("PRINTY_MANAGER_MATCH_RETRY_MINUTES", "30"))
+ PRINTY_MANAGER_MATCH_MAX_ATTEMPTS = int(os.environ.get("PRINTY_MANAGER_MATCH_MAX_ATTEMPTS", "8"))
+ 
++# Keep an open, visible SSE tab present without keeping a hidden tab online.
++REALTIME_HEARTBEAT_SECONDS = int(os.environ.get("REALTIME_HEARTBEAT_SECONDS", "20"))
++
+ SIMPLE_JWT = {
+     "ACCESS_TOKEN_LIFETIME": timedelta(minutes=30),
+     "REFRESH_TOKEN_LIFETIME": timedelta(days=REFRESH_TOKEN_DAYS),
+diff --git a/jobs/messaging.py b/jobs/messaging.py
+index 46acbdc..2e7442b 100644
+--- a/jobs/messaging.py
++++ b/jobs/messaging.py
+@@ -404,5 +404,8 @@ def mark_message_read(message: QuoteRequestMessage, user):
+ 
+         message.read_at = timezone.now()
+         message.save(update_fields=["read_at", "updated_at"])
++        from common.realtime import publish_read_after_commit
++
++        publish_read_after_commit([message.pk], user.pk)
+     return message
+ 
+diff --git a/notifications/services.py b/notifications/services.py
+index 9cc1b00..0aa86a8 100644
+--- a/notifications/services.py
++++ b/notifications/services.py
+@@ -10,7 +10,6 @@ from __future__ import annotations
+ 
+ import logging
+ import threading
+-from functools import partial
+ 
+ from django.conf import settings
+ from django.core.mail import send_mail
+@@ -141,15 +140,22 @@ def notify(
+         # emailed people about changes that could still roll back. The email
+         # now goes out after the transaction commits (immediately when there
+         # is no transaction), and a failure never breaks the caller.
++        from common.realtime import publish_notification
++
+         send_mail_after_commit(
+             subject=email_subject or "Printy update",
+             message=email_message or message or "",
+             recipient_list=[recipient.email],
++            after_send=lambda: publish_notification(notification.pk),
+         )
++    elif created:
++        from common.realtime import publish_notification_after_commit
++
++        publish_notification_after_commit(notification.pk)
+     return notification
+ 
+ 
+-def send_mail_after_commit(*, subject, message, recipient_list, from_email=None):
++def send_mail_after_commit(*, subject, message, recipient_list, from_email=None, after_send=None):
+     """Send a plain email once the current transaction commits.
+ 
+     The one path for ad-hoc emails outside the quote-message outbox (audit #8,
+@@ -169,21 +175,26 @@ def send_mail_after_commit(*, subject, message, recipient_list, from_email=None)
+         "from_email": from_email or getattr(settings, "DEFAULT_FROM_EMAIL", None),
+         "recipient_list": recipients,
+     }
++
++    def deliver() -> None:
++        _send_notification_email(**email_kwargs)
++        if after_send is not None:
++            after_send()
++
+     if getattr(settings, "EMAIL_OUTBOX_SEND_ASYNC", False):
+         # Same rule as the EmailOutbox path: outside local/test a slow or
+         # blocked SMTP host must not hold up the request that triggered the
+         # email (e.g. a buyer sending a quote request without artwork).
+         transaction.on_commit(
+             lambda: threading.Thread(
+-                target=_send_notification_email,
+-                kwargs=email_kwargs,
++                target=deliver,
+                 daemon=True,
+                 name="printy-notification-email",
+             ).start(),
+             robust=True,
+         )
+         return
+-    transaction.on_commit(partial(_send_notification_email, **email_kwargs), robust=True)
++    transaction.on_commit(deliver, robust=True)
+ 
+ 
+ def _send_notification_email(**email_kwargs):
+diff --git a/quotes/messaging.py b/quotes/messaging.py
+index 7febf85..b796f3e 100644
+--- a/quotes/messaging.py
++++ b/quotes/messaging.py
+@@ -549,6 +549,9 @@ def create_quote_message(
+         sent_at=timezone.now(),
+         metadata=payload,
+     )
++    from common.realtime import publish_message_after_commit
++
++    publish_message_after_commit(message.pk)
+     if send_email_copy and message.recipient_email:
+         # Audit #8: record "not sent yet" BEFORE scheduling the send. In
+         # autocommit mode on_commit runs the send immediately, and this save
+@@ -607,11 +610,30 @@ def mark_message_read(message):
+     if message.read_at is None:
+         message.read_at = timezone.now()
+         message.save(update_fields=["read_at", "updated_at"])
++        from common.realtime import publish_read_after_commit
++
++        publish_read_after_commit([message.pk], message.recipient_id)
+     return message
+ 
+ 
+ def mark_messages_read(queryset):
+     unread_queryset = queryset.filter(read_at__isnull=True)
++    messages = list(
++        unread_queryset.only(
++            "id", "recipient_id", "sender_id", "managed_job_id",
++            "quote_request_id", "visibility", "read_at",
++        )
++    )
+     timestamp = timezone.now()
+-    return unread_queryset.update(read_at=timestamp, updated_at=timestamp)
++    updated = unread_queryset.update(read_at=timestamp, updated_at=timestamp)
++    by_reader = {}
++    for message in messages:
++        if message.recipient_id:
++            by_reader.setdefault(message.recipient_id, []).append(message.pk)
++    if by_reader:
++        from common.realtime import publish_read_after_commit
++
++        for reader_id, message_ids in by_reader.items():
++            publish_read_after_commit(message_ids, reader_id)
++    return updated
+ 

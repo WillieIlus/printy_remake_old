@@ -1,0 +1,1182 @@
+diff --git a/accounts/serializers.py b/accounts/serializers.py
+index 4000fd2..ffc1b00 100644
+--- a/accounts/serializers.py
++++ b/accounts/serializers.py
+@@ -327,7 +327,11 @@ class UserSerializer(serializers.ModelSerializer):
+ class UserCreateSerializer(serializers.ModelSerializer):
+     """Serializer for user registration."""
+ 
+-    password = serializers.CharField(write_only=True, min_length=8)
++    password = serializers.CharField(
++        write_only=True,
++        min_length=8,
++        error_messages={"min_length": "Use at least 8 characters for your password."},
++    )
+     email = serializers.EmailField(
+         required=True,
+         validators=[
+@@ -565,7 +569,7 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
+ 
+         if not email and not phone:
+             raise serializers.ValidationError(
+-                {"detail": "Provide an email or a verified phone number."}
++                {"detail": "Enter your email address or verified phone number to sign in."}
+             )
+ 
+         from django.contrib.auth import authenticate
+@@ -596,7 +600,7 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
+ 
+         if not api_settings.USER_AUTHENTICATION_RULE(self.user):
+             raise serializers.ValidationError(
+-                {"detail": "No active account found with the given credentials."}
++                {"detail": "We couldn't sign you in. Check your email and password, or create an account."}
+             )
+ 
+         from allauth.account.models import EmailAddress
+@@ -606,7 +610,7 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
+             if email_obj and not email_obj.verified:
+                 raise serializers.ValidationError(
+                     {
+-                        "detail": "Your account exists but needs email verification.",
++                        "detail": "Verify your email before signing in. Open the link in your verification email, or request a new one.",
+                         "code": "EMAIL_UNVERIFIED",
+                         "email": self.user.email,
+                         "resend_available": True,
+diff --git a/accounts/services/client_invites.py b/accounts/services/client_invites.py
+index 0203ead..07d2db9 100644
+--- a/accounts/services/client_invites.py
++++ b/accounts/services/client_invites.py
+@@ -167,7 +167,7 @@ def claim_client_invite(*, token: str, password: str, name: str = ""):
+     if not token:
+         raise ValueError("A claim token is required.")
+     if not password or len(str(password)) < 8:
+-        raise ValueError("Choose a password with at least 8 characters.")
++        raise ValueError("Use at least 8 characters for your password.")
+ 
+     invite = ClientInvite.objects.filter(token=token).first()
+     if invite is None:
+diff --git a/accounts/test_email_verification_flow.py b/accounts/test_email_verification_flow.py
+index 6c7088f..9ab91b8 100644
+--- a/accounts/test_email_verification_flow.py
++++ b/accounts/test_email_verification_flow.py
+@@ -68,7 +68,10 @@ class EmailVerificationFlowTestCase(TestCase):
+ 
+         self.assertEqual(response.status_code, 400)
+         self.assertEqual(response.data["code"], "EMAIL_UNVERIFIED")
+-        self.assertEqual(response.data["message"], "Your account exists but needs email verification.")
++        self.assertEqual(
++            response.data["message"],
++            "Verify your email before signing in. Open the link in your verification email, or request a new one.",
++        )
+         self.assertEqual(response.data["email"], user.email)
+         self.assertTrue(response.data["resend_available"])
+ 
+diff --git a/accounts/test_phone_login_email_link.py b/accounts/test_phone_login_email_link.py
+index 3bd9772..c781987 100644
+--- a/accounts/test_phone_login_email_link.py
++++ b/accounts/test_phone_login_email_link.py
+@@ -74,7 +74,8 @@ class PhoneLoginEmailLinkTests(TestCase):
+         response = self._login("0700100003")
+ 
+         self.assertEqual(response.status_code, 400, response.data)
+-        self.assertIn("No active account", str(response.data))
++        self.assertIn("We couldn't sign you in", str(response.data))
++        self.assertIn("Check your email and password", str(response.data))
+ 
+     def test_unverified_phone_link_still_requires_the_right_password(self):
+         _make_user("wrong-password@printy.test", "0700100004", email_verified=True)
+diff --git a/accounts/test_registration_email_failure.py b/accounts/test_registration_email_failure.py
+index c4e5ebb..ba20099 100644
+--- a/accounts/test_registration_email_failure.py
++++ b/accounts/test_registration_email_failure.py
+@@ -44,6 +44,8 @@ class RegistrationSurvivesActivationEmailFailureTestCase(TestCase):
+         self.assertEqual(body["email"], self.email)
+         self.assertTrue(body["verification_required"])
+         self.assertFalse(body["activation_email_sent"])
++        self.assertIn("couldn't send a verification email", body["detail"])
++        self.assertNotIn("We sent a verification link", body["detail"])
+         self.assertIn("registration_activation_email_failed", logs.output[0])
+ 
+         user = User.objects.get(email=self.email)
+@@ -69,6 +71,8 @@ class RegistrationSurvivesActivationEmailFailureTestCase(TestCase):
+ 
+         self.assertEqual(response.status_code, 200)
+         self.assertFalse(response.json()["sent"])
++        self.assertEqual(response.json()["error_code"], "EMAIL_SEND_FAILED")
++        self.assertIn("couldn't send a new verification email", response.json()["detail"])
+ 
+     def test_activation_email_is_still_sent_when_the_backend_works(self):
+         with override_settings(EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend"):
+diff --git a/accounts/views.py b/accounts/views.py
+index f89bb2a..d138af3 100644
+--- a/accounts/views.py
++++ b/accounts/views.py
+@@ -75,25 +75,30 @@ class RegisterView(generics.CreateAPIView):
+         user = serializer.save()
+         headers = self.get_success_headers(serializer.data)
+         verification_required = getattr(django_settings, "ACCOUNT_EMAIL_VERIFICATION", "none") != "none"
++        activation_email_sent = getattr(serializer, "activation_email_sent", False)
++        if verification_required and activation_email_sent:
++            activation_detail = f"We sent a verification link to {user.email}. Open it to activate your account."
++        elif verification_required:
++            activation_detail = (
++                "Your account was created, but we couldn't send a verification email. "
++                "You can request another link from the sign-in page if you have an email address."
++            )
++        else:
++            activation_detail = "Your account is ready."
+         # Sign-up captures the number but does not pretend that it has been
+         # proven. The next action is deliberately explicit: sign in, then use
+         # Settings to verify it. No payout or login state is inferred from the
+         # mere presence of a phone number.
+         return Response(
+             {
+-                "detail": (
+-                    "Check your email to activate your Printy account. "
+-                    if verification_required
+-                    else "Your account is ready."
+-                )
+-                + " Sign in and verify your phone in Settings.",
++                "detail": activation_detail + " Sign in and verify your phone in Settings.",
+                 "email": user.email,
+                 "verification_required": verification_required,
+                 "phone_verification_required": True,
+                 "phone_status": "unverified",
+                 "phone_next_action": "Sign in, then verify your phone in Settings.",
+                 "resend_available": True,
+-                "activation_email_sent": getattr(serializer, "activation_email_sent", False),
++                "activation_email_sent": activation_email_sent,
+                 "claimed_guest_draft_id": getattr(getattr(serializer, "claimed_guest_draft", None), "id", None),
+                 **({"signup_intent": self.signup_intent} if self.signup_intent else {}),
+             },
+@@ -524,7 +529,7 @@ class ConfirmEmailView(APIView):
+                 "detail": (
+                     "This email is already verified."
+                     if already_verified
+-                    else "Email confirmed successfully."
++                    else "Your email is verified. You can sign in."
+                 ),
+                 "email": email_address.email,
+                 "verified": True,
+@@ -557,7 +562,7 @@ class ConfirmEmailView(APIView):
+         )
+         return Response(
+             {
+-                "detail": "This verification link is invalid.",
++                "detail": "This verification link is invalid or has expired. Request a new link to continue.",
+                 "code": "TOKEN_INVALID",
+             },
+             status=status.HTTP_400_BAD_REQUEST,
+@@ -611,7 +616,7 @@ class ConfirmEmailView(APIView):
+             )
+             return Response(
+                 {
+-                    "detail": "This verification link has expired. Request a new one.",
++                    "detail": "This verification link is invalid or has expired. Request a new link to continue.",
+                     "code": "TOKEN_EXPIRED",
+                 },
+                 status=status.HTTP_400_BAD_REQUEST,
+@@ -631,12 +636,13 @@ class ResendEmailConfirmationView(APIView):
+         email = request.data.get("email", "").strip().lower()
+         if not email:
+             return Response(
+-                {"detail": "email is required."}, status=status.HTTP_400_BAD_REQUEST
++                {"detail": "Enter the email address for your account, then request a new verification link."}, status=status.HTTP_400_BAD_REQUEST
+             )
+ 
+         from allauth.account.models import EmailAddress
+ 
+         sent = False
++        send_failed = False
+         already_verified = False
+         email_address = (
+             EmailAddress.objects.filter(email__iexact=email, verified=False)
+@@ -653,6 +659,7 @@ class ResendEmailConfirmationView(APIView):
+                 email_address.send_confirmation(request)
+                 sent = True
+             except Exception:
++                send_failed = True
+                 logger.exception(
+                     "email_verification_resend_failed email=%s",
+                     _mask_email(email),
+@@ -668,10 +675,13 @@ class ResendEmailConfirmationView(APIView):
+                 "detail": (
+                     "This email is already verified. You can sign in."
+                     if already_verified
++                    else "We couldn't send a new verification email. Check your connection and try again."
++                    if send_failed
+                     else "If that address exists and is unverified, a new confirmation email has been sent."
+                 ),
+                 "sent": sent,
+                 "already_verified": already_verified,
++                "error_code": "EMAIL_SEND_FAILED" if send_failed else "",
+             }
+         )
+ 
+@@ -731,13 +741,19 @@ class PasswordResetConfirmView(APIView):
+ 
+         if not opaque_key or not password:
+             return Response(
+-                {"detail": "key and password are required."},
++                {"detail": "Open the link in your reset email and enter a new password."},
++                status=status.HTTP_400_BAD_REQUEST,
++            )
++
++        if len(password) < 8:
++            return Response(
++                {"detail": "Use at least 8 characters for your password."},
+                 status=status.HTTP_400_BAD_REQUEST,
+             )
+ 
+         if "-" not in opaque_key:
+             return Response(
+-                {"detail": "Invalid password reset key."},
++                {"detail": "This password reset link is invalid or has expired. Request a new link to continue."},
+                 status=status.HTTP_400_BAD_REQUEST,
+             )
+ 
+@@ -745,7 +761,7 @@ class PasswordResetConfirmView(APIView):
+         token_form = UserTokenForm(data={"uidb36": uidb36, "key": temp_key})
+         if not token_form.is_valid():
+             return Response(
+-                {"detail": "Invalid or expired password reset key."},
++                {"detail": "This password reset link is invalid or has expired. Request a new link to continue."},
+                 status=status.HTTP_400_BAD_REQUEST,
+             )
+ 
+@@ -759,7 +775,7 @@ class PasswordResetConfirmView(APIView):
+             for field_errors in reset_form.errors.values():
+                 errors.extend(field_errors)
+             return Response(
+-                {"detail": " ".join(errors) or "Password reset failed."},
++                {"detail": " ".join(errors) or "We couldn't reset your password. Request a new reset link and try again."},
+                 status=status.HTTP_400_BAD_REQUEST,
+             )
+ 
+@@ -785,7 +801,13 @@ class PasswordChangeView(APIView):
+ 
+         if not current_password or not new_password:
+             return Response(
+-                {"detail": "current_password and new_password are required."},
++                {"detail": "Enter your current password and a new password with at least 8 characters."},
++                status=status.HTTP_400_BAD_REQUEST,
++            )
++
++        if len(new_password) < 8:
++            return Response(
++                {"detail": "Use at least 8 characters for your password."},
+                 status=status.HTTP_400_BAD_REQUEST,
+             )
+ 
+@@ -802,7 +824,7 @@ class PasswordChangeView(APIView):
+             for field_errors in form.errors.values():
+                 errors.extend(field_errors)
+             return Response(
+-                {"detail": " ".join(errors) or "Password change failed."},
++                {"detail": " ".join(errors) or "We couldn't change your password. Check your current password and try again."},
+                 status=status.HTTP_400_BAD_REQUEST,
+             )
+ 
+diff --git a/api/quote_serializers.py b/api/quote_serializers.py
+index 4d4344d..241f258 100644
+--- a/api/quote_serializers.py
++++ b/api/quote_serializers.py
+@@ -373,6 +373,12 @@ class QuoteRequestMessageSerializer(serializers.ModelSerializer):
+         ]
+ 
+     def get_sender_name(self, obj):
++        if str(obj.sender_role or "").lower() == "shop":
++            request = self.context.get("request")
++            if resolve_actor(getattr(request, "user", None)) == CLIENT_ACTOR:
++                from quotes.sender_identity import quote_sender_name
++
++                return quote_sender_name(obj.quote_request, quote=obj.quote)
+         sender = obj.sender
+         if not sender:
+             return "System"
+@@ -450,6 +456,10 @@ class QuoteInboxMessageSerializer(serializers.ModelSerializer):
+                 data, quote_request=instance.quote_request, quote=instance.quote
+             )
+         elif actor == CLIENT_ACTOR:
++            if instance.message_type == instance.MessageType.QUOTE_RESPONSE_SENT:
++                from quotes.sender_identity import quote_sender_name
++
++                data["subject"] = f"{quote_sender_name(instance.quote_request, quote=instance.quote)} sent a quote"
+             data = redact_shop_identity(
+                 data, quote_request=instance.quote_request, quote=instance.quote
+             )
+@@ -460,6 +470,10 @@ class QuoteInboxMessageSerializer(serializers.ModelSerializer):
+         actor = resolve_actor(getattr(request, "user", None))
+         topology_mode = resolve_topology_mode_for_quote_request(obj.quote_request)
+         if actor == CLIENT_ACTOR:
++            if obj.message_type == obj.MessageType.QUOTE_RESPONSE_SENT:
++                from quotes.sender_identity import quote_sender_name
++
++                return quote_sender_name(obj.quote_request, quote=obj.quote)
+             return project_client_counterparty_name(
+                 fallback_name=obj.shop.name if obj.shop_id else None,
+                 topology_mode=topology_mode,
+@@ -632,10 +646,9 @@ class QuoteRequestCustomerListSerializer(serializers.ModelSerializer):
+         request = self.context.get("request")
+         actor = resolve_actor(getattr(request, "user", None))
+         if actor == CLIENT_ACTOR:
+-            return project_client_counterparty_name(
+-                fallback_name=obj.shop.name if obj.shop_id else None,
+-                request_snapshot=getattr(obj, "request_snapshot", None),
+-            )
++            from quotes.sender_identity import quote_sender_name
++
++            return quote_sender_name(obj, quote=obj.get_latest_quote())
+         return project_identity(obj.shop.name, actor=actor)
+ 
+     def get_items_count(self, obj):
+@@ -728,10 +741,9 @@ class QuoteRequestCustomerDetailSerializer(serializers.ModelSerializer):
+         request = self.context.get("request")
+         actor = resolve_actor(getattr(request, "user", None))
+         if actor == CLIENT_ACTOR:
+-            return project_client_counterparty_name(
+-                fallback_name=obj.shop.name if obj.shop_id else None,
+-                request_snapshot=getattr(obj, "request_snapshot", None),
+-            )
++            from quotes.sender_identity import quote_sender_name
++
++            return quote_sender_name(obj, quote=obj.get_latest_quote())
+         return project_identity(obj.shop.name, actor=actor)
+ 
+     def get_whatsapp_summary(self, obj):
+@@ -1365,11 +1377,9 @@ class QuoteDetailSerializer(serializers.ModelSerializer):
+         request = self.context.get("request")
+         actor = resolve_actor(getattr(request, "user", None))
+         if actor == CLIENT_ACTOR:
+-            return project_client_counterparty_name(
+-                fallback_name=obj.shop.name if obj.shop_id else None,
+-                request_snapshot=getattr(obj.quote_request, "request_snapshot", None),
+-                response_snapshot=obj.response_snapshot,
+-            )
++            from quotes.sender_identity import quote_sender_name
++
++            return quote_sender_name(obj.quote_request, quote=obj)
+         return project_identity(obj.shop.name, actor=actor)
+ 
+     def get_whatsapp_summary(self, obj):
+diff --git a/api/quote_views.py b/api/quote_views.py
+index f54ce87..63902b8 100644
+--- a/api/quote_views.py
++++ b/api/quote_views.py
+@@ -44,6 +44,7 @@ from quotes.choices import QuoteStatus, QuoteOfferStatus
+ from quotes.guardrails import expire_quote
+ from quotes.messaging import create_quote_message, mark_message_read, mark_messages_read
+ from quotes.models import QuoteRequest, QuoteRequestAttachment, QuoteRequestMessage, Quote, QuoteAttachment
++from quotes.sender_identity import quote_sender_name
+ from quotes.acceptance import accept_quote_for_payment
+ from quotes.draft_pdf import pdf_unavailable_payload, render_calculator_draft_pdf
+ from quotes.request_brief import build_quote_request_brief, build_quote_request_whatsapp_handoff
+@@ -782,7 +783,8 @@ class IncomingRequestViewSet(ForceJSONNegotiationForActionsMixin, viewsets.ReadO
+                     sender=request.user,
+                     sender_role="shop",
+                     message_kind="quote",
+-                    body=serializer.validated_data.get("note", "") or "The shop sent a quote.",
++                    body=serializer.validated_data.get("note", "")
++                    or f"{quote_sender_name(qr, quote=quote)} sent a quote.",
+                     quote=quote,
+                     metadata={
+                         "status": QuoteStatus.QUOTED,
+@@ -913,7 +915,7 @@ class QuoteViewSet(viewsets.ModelViewSet):
+             sender=request.user,
+             sender_role="shop",
+             message_kind="quote",
+-            body=quote.note or "The shop revised the quote.",
++            body=quote.note or f"{quote_sender_name(quote.quote_request, quote=quote)} revised the quote.",
+             quote=quote,
+             metadata={
+                 "status": QuoteStatus.QUOTED,
+diff --git a/api/test_managed_job_delivery_flow.py b/api/test_managed_job_delivery_flow.py
+index 48bdc16..99167f3 100644
+--- a/api/test_managed_job_delivery_flow.py
++++ b/api/test_managed_job_delivery_flow.py
+@@ -8,6 +8,8 @@ from decimal import Decimal
+ 
+ from django.contrib.auth import get_user_model
+ from django.test import TestCase, override_settings
++from django.utils import timezone
++from django.utils.dateparse import parse_datetime
+ from rest_framework.test import APIClient
+ from django.core.files.uploadedfile import SimpleUploadedFile
+ 
+@@ -110,6 +112,14 @@ class ManagedJobDeliveryCompletionTestCase(TestCase):
+         self.assertIsNotNone(self.managed_job.delivered_at)
+         self.assertEqual(self.managed_job.handover_code, "K74Q")
+         self.assertEqual(self.managed_job.operational_snapshot.get("delivery_note"), "Handed to rider at 2pm.")
++        self.assertEqual(parse_datetime(response.json()["delivered_at"]), self.managed_job.delivered_at)
++
++        card = self.client.get(f"/api/managed-jobs/{self.managed_job.id}/card/")
++        self.assertEqual(card.status_code, 200)
++        self.assertEqual(
++            parse_datetime(card.json()["jobs"][0]["delivery"]["delivered_at"]),
++            self.managed_job.delivered_at,
++        )
+ 
+         self.production_order.refresh_from_db()
+         self.assertEqual(self.production_order.delivery_status, ProductionOrder.DELIVERY_DELIVERED)
+@@ -120,6 +130,21 @@ class ManagedJobDeliveryCompletionTestCase(TestCase):
+         self.assertTrue(self._notifications_for(self.client_user).exists())
+         self.assertTrue(self._notifications_for(self.partner).exists())
+ 
++    def test_card_keeps_recorded_delivery_without_a_handover_code(self):
++        delivered_at = timezone.now()
++        self.managed_job.status = ManagedJobStatus.DELIVERED
++        self.managed_job.delivered_at = delivered_at
++        self.managed_job.handover_code = ""
++        self.managed_job.save(update_fields=["status", "delivered_at", "handover_code"])
++        self.client.force_authenticate(user=self.shop_owner)
++
++        response = self.client.get(f"/api/managed-jobs/{self.managed_job.id}/card/")
++
++        self.assertEqual(response.status_code, 200)
++        delivery = response.json()["jobs"][0]["delivery"]
++        self.assertEqual(parse_datetime(delivery["delivered_at"]), delivered_at)
++        self.assertNotIn("handover_code", delivery)
++
+     def test_ops_can_mark_delivered_but_client_cannot(self):
+         self.client.force_authenticate(user=self.ops)
+         ops_response = self.client.post(
+diff --git a/api/test_quote_inbox_message_links.py b/api/test_quote_inbox_message_links.py
+index e6ff3de..02ca898 100644
+--- a/api/test_quote_inbox_message_links.py
++++ b/api/test_quote_inbox_message_links.py
+@@ -1,10 +1,13 @@
+ """Inbox message action links are normalised out of the legacy /dashboard/* scheme."""
+ from django.contrib.auth import get_user_model
++from django.contrib.auth.models import AnonymousUser
+ from django.test import TestCase, override_settings
+ from rest_framework.test import APIRequestFactory
+ 
+-from api.quote_serializers import QuoteInboxMessageSerializer
++from accounts.models import UserProfile
++from api.quote_serializers import QuoteInboxMessageSerializer, QuoteRequestMessageSerializer
+ from quotes.models import QuoteRequest, QuoteRequestMessage
++from shops.models import Shop
+ 
+ 
+ User = get_user_model()
+@@ -50,6 +53,84 @@ class QuoteInboxMessageActionUrlTestCase(TestCase):
+         )
+         self.assertEqual(self.serialize_action_url(message), "/app/buyer?tab=quote")
+ 
++    def test_client_quote_sender_uses_public_manager_name_without_changing_public_projection(self):
++        from quotes.sender_identity import quote_sender_name
++
++        shop_owner = User.objects.create_user(
++            email="projected-shop-owner@example.com",
++            password="pass12345",
++            role=User.Role.PRODUCTION,
++        )
++        shop = Shop.objects.create(
++            owner=shop_owner,
++            name="Projected Shop",
++            slug="projected-shop",
++            is_active=True,
++        )
++        manager = User.objects.create_user(
++            email="public-manager@example.com",
++            password="pass12345",
++            role=User.Role.PARTNER,
++            partner_profile_enabled=True,
++            name="Internal Account Name",
++        )
++        UserProfile.objects.update_or_create(
++            user=manager,
++            defaults={"public_display_name": "Public Manager"},
++        )
++        self.quote_request.shop = shop
++        self.quote_request.assigned_manager = manager
++        self.quote_request.request_snapshot = {"source": "partner_quote_builder"}
++        self.quote_request.save(update_fields=["shop", "assigned_manager", "request_snapshot"])
++        message = QuoteRequestMessage.objects.create(
++            quote_request=self.quote_request,
++            shop=shop,
++            sender=manager,
++            sender_role=QuoteRequestMessage.SenderRole.SHOP,
++            recipient_role=QuoteRequestMessage.RecipientRole.CLIENT,
++            message_type=QuoteRequestMessage.MessageType.QUOTE_RESPONSE_SENT,
++            subject="Projected Shop sent you a quote",
++            body="Here is your quote.",
++        )
++        request = self.factory.get("/api/client/messages/")
++        request.user = self.client_user
++
++        inbox = QuoteInboxMessageSerializer(message, context={"request": request}).data
++        self.assertEqual(inbox["shop_name"], "Public Manager")
++        self.assertEqual(inbox["subject"], "Public Manager sent a quote")
++        conversation = QuoteRequestMessageSerializer(message, context={"request": request}).data
++        self.assertEqual(conversation["sender_name"], "Public Manager")
++
++        from decimal import Decimal
++        from quotes.choices import QuoteOfferStatus
++        from quotes.messaging import _build_email_payload
++        from quotes.models import Quote
++
++        quote = Quote.objects.create(
++            quote_request=self.quote_request,
++            shop=shop,
++            created_by=manager,
++            status=QuoteOfferStatus.SENT,
++            total=Decimal("100.00"),
++        )
++        message.quote = quote
++        message.save(update_fields=["quote"])
++        email = _build_email_payload(message)
++        self.assertEqual(email["subject"], "Public Manager sent you a quote")
++        self.assertEqual(email["context"]["intro"], "Public Manager responded to your request in Printy.")
++        self.assertEqual(email["context"]["summary_rows"][0]["value"], "Public Manager")
++
++        request.user = AnonymousUser()
++        public = QuoteInboxMessageSerializer(message, context={"request": request}).data
++        self.assertEqual(public["shop_name"], shop.name)
++        self.assertEqual(public["subject"], "Projected Shop sent you a quote")
++
++        self.quote_request.request_snapshot = {
++            "direct_shop_intake": True,
++            "visibility": {"topology_mode": "marketplace_legacy"},
++        }
++        self.assertEqual(quote_sender_name(self.quote_request), shop.name)
++
+     def test_missing_action_url_returns_empty(self):
+         message = QuoteRequestMessage.objects.create(
+             quote_request=self.quote_request,
+diff --git a/api/test_workflow_serializers.py b/api/test_workflow_serializers.py
+index 3feb4ba..f52f370 100644
+--- a/api/test_workflow_serializers.py
++++ b/api/test_workflow_serializers.py
+@@ -3,12 +3,17 @@ from decimal import Decimal
+ from django.test import TestCase
+ from rest_framework.test import APIClient, APIRequestFactory
+ 
+-from accounts.models import User
++from accounts.models import User, UserProfile
+ from api.dashboard_views import PartnerQuoteListDetailView
+-from api.workflow_serializers import QuoteRequestReadSerializer, QuoteResponseReadSerializer
++from api.workflow_serializers import (
++    ClientQuoteRequestDetailSerializer,
++    QuoteConversationMessageSerializer,
++    QuoteRequestReadSerializer,
++    QuoteResponseReadSerializer,
++)
+ from pricing.services.platform_fee_policy import create_quote_financial_split
+ from quotes.choices import QuoteOfferStatus, QuoteStatus
+-from quotes.models import Quote, QuoteRequest
++from quotes.models import Quote, QuoteRequest, QuoteRequestMessage
+ from shops.models import Shop
+ 
+ 
+@@ -74,6 +79,45 @@ class QuoteClientTotalSerializerRegressionTestCase(TestCase):
+ 
+         self.assertEqual(Decimal(str(payload["total"])), Decimal("1600.00"))
+ 
++    def test_client_quote_sender_uses_public_manager_name_in_workflow_views(self):
++        manager = User.objects.create_user(
++            email="workflow-public-manager@test.com",
++            password="pass12345",
++            role=User.Role.PARTNER,
++            partner_profile_enabled=True,
++            name="Internal Workflow Name",
++        )
++        UserProfile.objects.update_or_create(
++            user=manager,
++            defaults={"public_display_name": "Workflow Public Manager"},
++        )
++        self.quote_request.shop = self.shop
++        self.quote_request.assigned_manager = manager
++        self.quote_request.request_snapshot = {"source": "partner_quote_builder"}
++        self.quote_request.save()
++        quote = self._quote()
++        message = QuoteRequestMessage.objects.create(
++            quote_request=self.quote_request,
++            quote=quote,
++            shop=self.shop,
++            sender=manager,
++            recipient=self.client_user,
++            sender_role=QuoteRequestMessage.SenderRole.SHOP,
++            recipient_role=QuoteRequestMessage.RecipientRole.CLIENT,
++            message_type=QuoteRequestMessage.MessageType.QUOTE_RESPONSE_SENT,
++            subject="Serializer Shop sent you a quote",
++            body="Here is your quote.",
++        )
++
++        request = self._request()
++        conversation = QuoteConversationMessageSerializer(message, context={"request": request}).data
++        self.assertEqual(conversation["sender_name"], "Workflow Public Manager")
++        response_payload = QuoteResponseReadSerializer(quote, context={"request": request}).data
++        self.assertEqual(response_payload["conversation"][0]["sender_name"], "Workflow Public Manager")
++        detail = ClientQuoteRequestDetailSerializer(self.quote_request, context={"request": request}).data
++        self.assertEqual(detail["assigned_manager"]["display_name"], "Workflow Public Manager")
++        self.assertNotIn("shop_name", detail)
++
+     def test_quote_request_serializer_handles_latest_quote_without_financial_split(self):
+         self._quote(snapshot_total="1550.00")
+ 
+diff --git a/api/workflow_serializers.py b/api/workflow_serializers.py
+index af57b12..2b9209a 100644
+--- a/api/workflow_serializers.py
++++ b/api/workflow_serializers.py
+@@ -1802,6 +1802,12 @@ class QuoteConversationMessageSerializer(serializers.ModelSerializer):
+         return data
+ 
+     def get_sender_name(self, obj):
++        request = self.context.get("request")
++        actor = resolve_actor(getattr(request, "user", None))
++        if obj.sender_role == QuoteRequestMessage.SenderRole.SHOP and actor == CLIENT_ACTOR:
++            from quotes.sender_identity import quote_sender_name
++
++            return quote_sender_name(obj.quote_request, quote=obj.quote)
+         sender = obj.sender
+         if not sender:
+             return "System"
+diff --git a/api/workflow_views.py b/api/workflow_views.py
+index 213f9b8..de46214 100644
+--- a/api/workflow_views.py
++++ b/api/workflow_views.py
+@@ -2776,11 +2776,11 @@ class ShopResponseReplyView(APIView):
+             proposed_finishing=serializer.validated_data.get("proposed_finishing"),
+         )
+         if buyer and buyer.id != request.user.id:
+-            if is_manager:
+-                # Managed jobs never name the print shop to the buyer.
+-                sender_name = getattr(request.user, "name", "") or "Your print manager"
+-            else:
+-                sender_name = project_identity(quote.shop.name, actor=CLIENT_ACTOR)
++            from quotes.sender_identity import quote_sender_name
++
++            # The buyer sees the effective manager's public name, or the
++            # projected shop identity for direct-shop submissions.
++            sender_name = quote_sender_name(quote_request, quote=quote)
+             notify_quote_event(
+                 recipient=buyer,
+                 notification_type=Notification.SHOP_QUESTION_ASKED,
+diff --git a/jobs/artwork_confirmation.py b/jobs/artwork_confirmation.py
+index 5ce61ff..0f9f69d 100644
+--- a/jobs/artwork_confirmation.py
++++ b/jobs/artwork_confirmation.py
+@@ -57,9 +57,9 @@ def artwork_confirmation_blocks_dispatch(managed_job: ManagedJob) -> bool:
+ def require_artwork_confirmation_dispatch_ready(managed_job: ManagedJob) -> None:
+     payload = get_artwork_confirmation_payload(managed_job)
+     if payload["state"] == ARTWORK_CONFIRMATION_REQUESTED:
+-        raise ValidationError("Client artwork confirmation is required before dispatch.")
++        raise ValidationError("The buyer must confirm the artwork before dispatch. Ask the buyer to review it in Printy.")
+     if payload["state"] == ARTWORK_CONFIRMATION_REJECTED:
+-        raise ValidationError("Client requested artwork changes before dispatch.")
++        raise ValidationError("The buyer requested artwork changes. Review the requested changes before dispatching.")
+ 
+ 
+ def _save_payload(*, managed_job: ManagedJob, payload: dict) -> ManagedJob:
+diff --git a/jobs/auto_payouts.py b/jobs/auto_payouts.py
+index 7c3aa69..2b8a852 100644
+--- a/jobs/auto_payouts.py
++++ b/jobs/auto_payouts.py
+@@ -111,7 +111,7 @@ WAITING_REASON_TEXT = {
+     WAIT_PAYMENT_NOT_VERIFIED: "The client payment is not verified as paid (or a payment needs review).",
+     WAIT_DISPUTE_OPEN: "The job has an open dispute.",
+     WAIT_LATENESS_HOLD: "A lateness payout hold is set on the job.",
+-    WAIT_JOB_NOT_COMPLETED: "The job is not completed.",
++    WAIT_JOB_NOT_COMPLETED: "The job is still in production or delivery is not finished.",
+     WAIT_NO_RECIPIENT: "No recipient account for this party.",
+     WAIT_CANNOT_RECEIVE_PAYOUTS: "The recipient account cannot receive payouts (capability off).",
+     WAIT_PHONE_UNVERIFIED: "The recipient has no verified M-Pesa phone number.",
+@@ -137,6 +137,15 @@ WAITING_REASON_TEXT = {
+     REVIEW_QUEUE_TIMEOUT: "Daraja reported a queue timeout. Check the M-Pesa statement.",
+ }
+ 
++RECEIPT_WAIT_TEXT = "Waiting for you to confirm you received the job."
++PRODUCTION_WAIT_TEXT = "Wait until production and delivery are finished, then the buyer can confirm receipt."
++
++
++def _awaiting_receipt(job, reason: str) -> bool:
++    """A delivered job is waiting for receipt, not still in production."""
++    return reason == WAIT_JOB_NOT_COMPLETED and str(getattr(job, "status", "") or "") == ManagedJobStatus.DELIVERED
++
++
+ # Approving these needs confirm_not_paid: money may already have moved.
+ POSSIBLY_PAID_REASONS = {REVIEW_AMBIGUOUS_SEND, REVIEW_RESULT_TIMEOUT, REVIEW_QUEUE_TIMEOUT}
+ # Data problems an approval cannot wave through: fix the data instead.
+@@ -413,7 +422,10 @@ def _set_waiting(payout: P, reason: str, *, source: str = SOURCE_AUTO) -> bool:
+         return False
+     previous = payout.waiting_reason
+     payout.waiting_reason = reason
+-    payout.waiting_detail = WAITING_REASON_TEXT.get(reason, "")
++    detail = WAITING_REASON_TEXT.get(reason, "")
++    if reason == WAIT_JOB_NOT_COMPLETED:
++        detail = RECEIPT_WAIT_TEXT if _awaiting_receipt(payout.managed_job, reason) else PRODUCTION_WAIT_TEXT
++    payout.waiting_detail = detail
+     audit_entry(payout, event="waiting_reason", source=source, reason=reason, previous_reason=previous)
+     return True
+ 
+@@ -1085,7 +1097,14 @@ def _payout_action(payout: P, *, admin: bool) -> dict:
+     if reason == WAIT_PAYMENT_NOT_VERIFIED:
+         return {"code": "await_payment", "text": "The client payment is not confirmed yet. Do not start another payment while its status is being checked."}
+     if reason == WAIT_JOB_NOT_COMPLETED:
+-        return {"code": "await_completion", "text": "Wait until the job is completed and confirmed before the payout is released."}
++        return {
++            "code": "await_completion",
++            "text": (
++                "Waiting for the buyer to confirm receipt. The payout cannot be released until that confirmation is recorded."
++                if _awaiting_receipt(payout.managed_job, reason)
++                else "The job is still in production or delivery. Wait until the buyer confirms receipt before this payout is released."
++            ),
++        }
+     if reason == WAIT_LATENESS_HOLD:
+         return {"code": "resolve_hold", "text": "A payout hold is active. Contact Printy support for the next step."}
+     if reason == WAIT_CANNOT_RECEIVE_PAYOUTS or reason == WAIT_NO_RECIPIENT:
+@@ -1123,7 +1142,7 @@ def _payout_state_label(payout: P) -> str:
+     if reason == WAIT_PAYMENT_NOT_VERIFIED:
+         return "Awaiting payment confirmation"
+     if reason == WAIT_JOB_NOT_COMPLETED:
+-        return "Awaiting job completion"
++        return "Awaiting receipt confirmation" if _awaiting_receipt(job, reason) else "In production"
+     return "Payout pending"
+ 
+ 
+@@ -1144,6 +1163,11 @@ def payout_row(payout: P, *, admin: bool = True) -> dict:
+         "transfer_reference": payout.transfer_reference,
+     }
+     job = payout.managed_job
++    if payout.waiting_reason == WAIT_JOB_NOT_COMPLETED:
++        payout.waiting_detail = (
++            RECEIPT_WAIT_TEXT if _awaiting_receipt(job, payout.waiting_reason) else PRODUCTION_WAIT_TEXT
++        )
++        row["waiting_detail"] = payout.waiting_detail
+     phone = recipient_phone_state(payout.recipient)
+     action = _payout_action(payout, admin=admin)
+     is_open = payout.status not in {P.STATUS_RELEASED, P.STATUS_CANCELLED}
+diff --git a/jobs/buyer_tracking.py b/jobs/buyer_tracking.py
+index 60673c8..5e21075 100644
+--- a/jobs/buyer_tracking.py
++++ b/jobs/buyer_tracking.py
+@@ -162,6 +162,7 @@ def build_tracked_job(job: ManagedJob, *, now: datetime | None = None) -> dict[s
+     remaining = 0 if is_late else _remaining_sla_minutes(milestones)
+     last_updated_at = _last_updated_at(job=job, stages=stages)
+     artwork_state = managed_job_artwork_state(managed_job=job)
++    artwork_workflow = get_artwork_workflow_payload(job)
+ 
+     # P10 (C04): one server-computed ticket (7 stages). Legacy 7-milestone fields kept.
+     try:
+@@ -182,6 +183,9 @@ def build_tracked_job(job: ManagedJob, *, now: datetime | None = None) -> dict[s
+             current_key=current_key,
+             finishing_labels=finishing_names,
+             delivered=milestones["delivered"],
++            artwork_received=artwork_state["artwork_uploaded"],
++            artwork_approved=artwork_state["artwork_approved"],
++            artwork_review_state=artwork_workflow.get("review_state", ""),
+         ),
+         "stage_number": _stage_number(current_key, stages),
+         "stage_count": len(stages),
+@@ -191,6 +195,9 @@ def build_tracked_job(job: ManagedJob, *, now: datetime | None = None) -> dict[s
+             if str(getattr(job, "status", "") or "") in {"delivered", "completed"} and getattr(job, "handover_code", "")
+             else ""
+         ),
++        "status": job.status,
++        "delivered_at": _iso(job.delivered_at),
++        "completed_at": _iso(job.completed_at),
+         "state": _buyer_state(is_late=is_late, delivered=milestones["delivered"]),
+         "stages": stages,
+         "finishing_steps": finishing_steps,
+@@ -213,7 +220,7 @@ def build_tracked_job(job: ManagedJob, *, now: datetime | None = None) -> dict[s
+         "artwork_missing": artwork_state["artwork_missing"],
+         "artwork_status_label": artwork_state["artwork_status_label"],
+         "artwork_confirmation": get_artwork_confirmation_payload(job),
+-        "artwork_workflow": get_artwork_workflow_payload(job),
++        "artwork_workflow": artwork_workflow,
+         "dispute_open": job.dispute_open,
+         "next_step": next_step,
+         "attention": build_attention(job, "buyer", next_step),
+@@ -302,10 +309,26 @@ def _last_updated_at(*, job: ManagedJob, stages: list[dict[str, Any]]) -> str:
+     return _iso(latest)
+ 
+ 
+-def _stage_note(*, current_key: str, finishing_labels: list[str], delivered: bool) -> str:
++def _stage_note(
++    *,
++    current_key: str,
++    finishing_labels: list[str],
++    delivered: bool,
++    artwork_received: bool = False,
++    artwork_approved: bool = False,
++    artwork_review_state: str = "",
++) -> str:
+     """Plain words for the buyer, e.g. "Being laminated" (never shop identity)."""
+     if delivered:
+         return "Delivered"
++    if current_key == "artwork_check":
++        if artwork_review_state == "changes_requested":
++            return "Your manager requested artwork changes. Upload the revised artwork."
++        if artwork_approved:
++            return "Artwork approved — waiting for production to start."
++        if artwork_received:
++            return "Artwork received — waiting for your manager to review."
++        return "Upload your artwork to continue."
+     if current_key == "finishing":
+         label = finishing_labels[0] if finishing_labels else ""
+         lowered = label.lower()
+@@ -320,7 +343,6 @@ def _stage_note(*, current_key: str, finishing_labels: list[str], delivered: boo
+         return "Finishing"
+     return {
+         "payment_received": "Payment received",
+-        "artwork_check": "Checking your artwork",
+         "printing": "Printing",
+         "quality_check": "Quality check",
+         "out_for_delivery": "Out for delivery",
+diff --git a/jobs/card_projection.py b/jobs/card_projection.py
+index c5d1922..bd5969a 100644
+--- a/jobs/card_projection.py
++++ b/jobs/card_projection.py
+@@ -576,8 +576,12 @@ def _delivery_payload(job) -> dict[str, Any] | None:
+         "city": str(details.get("city") or "").strip(),
+         "method": str(details.get("delivery_method") or details.get("delivery_option") or "").strip(),
+     }
+-    if str(getattr(job, "status", "") or "") in {"delivered", "completed"} and getattr(job, "handover_code", ""):
+-        payload["handover_code"] = str(job.handover_code)
++    if str(getattr(job, "status", "") or "") in {"delivered", "completed"}:
++        delivered_at = getattr(job, "delivered_at", None)
++        if delivered_at:
++            payload["delivered_at"] = delivered_at.isoformat() if hasattr(delivered_at, "isoformat") else str(delivered_at)
++        if getattr(job, "handover_code", ""):
++            payload["handover_code"] = str(job.handover_code)
+     return {key: value for key, value in payload.items() if value} or None
+ 
+ 
+diff --git a/jobs/file_services.py b/jobs/file_services.py
+index 8d4e4f2..fc52920 100644
+--- a/jobs/file_services.py
++++ b/jobs/file_services.py
+@@ -95,10 +95,12 @@ def managed_job_artwork_state(*, managed_job: ManagedJob) -> dict[str, Any]:
+         "released",
+     }
+     artwork_approved = False
++    artwork_review_state = ""
+     try:
+-        from jobs.artwork_workflow import artwork_satisfied
++        from jobs.artwork_workflow import artwork_satisfied, get_artwork_workflow_payload
+ 
+         artwork_approved = bool(artwork_satisfied(managed_job))
++        artwork_review_state = str(get_artwork_workflow_payload(managed_job).get("review_state") or "")
+     except Exception:
+         artwork_approved = False
+     # Approved without a file: the manager confirmed that they hold the artwork.
+@@ -108,12 +110,14 @@ def managed_job_artwork_state(*, managed_job: ManagedJob) -> dict[str, Any]:
+ 
+     if artwork_approved:
+         status_label = "Artwork approved" if has_artwork else "Your manager has the artwork"
++    elif has_artwork and artwork_review_state == "changes_requested":
++        status_label = "Your manager requested artwork changes. Upload the revised artwork."
+     elif has_artwork:
+-        status_label = "Artwork awaiting manager approval"
++        status_label = "Artwork received — waiting for your manager to review."
+     elif payment_confirmed:
+-        status_label = "Artwork required before dispatch"
++        status_label = "Upload your artwork to continue."
+     elif artwork_required:
+-        status_label = "Artwork still needed"
++        status_label = "Upload your artwork to continue."
+     else:
+         status_label = "Artwork optional for now"
+ 
+diff --git a/jobs/test_auto_payouts.py b/jobs/test_auto_payouts.py
+index deb9dc7..a400781 100644
+--- a/jobs/test_auto_payouts.py
++++ b/jobs/test_auto_payouts.py
+@@ -386,6 +386,21 @@ class BlockedCasesPayNothingTests(AutoPayoutBase):
+         self.assertEqual(fake.calls, [])
+         self.assertEqual({r.waiting_reason for r in self.payouts().values()}, {auto_payouts.REVIEW_AMOUNT_MISMATCH})
+ 
++    def test_waiting_copy_distinguishes_receipt_from_production(self):
++        cases = (
++            (ManagedJobStatus.DELIVERED, "Awaiting receipt confirmation", auto_payouts.RECEIPT_WAIT_TEXT),
++            (ManagedJobStatus.IN_PRODUCTION, "In production", auto_payouts.PRODUCTION_WAIT_TEXT),
++        )
++        for status, label, detail in cases:
++            with self.subTest(status=status):
++                job = self.make_job(tag=f"copy-{status}", status=status)
++                auto_payouts.prepare_job_payouts(job.pk)
++                for payout in P.objects.filter(managed_job=job):
++                    projected = auto_payouts.payout_row(payout, admin=False)
++                    self.assertEqual(projected["state_label"], label)
++                    self.assertEqual(projected["waiting_detail"], detail)
++                    self.assertIn("receipt" if status == ManagedJobStatus.DELIVERED else "production", projected["next_action"].lower())
++
+     def test_job_no_longer_completed_blocks_at_send_time(self):
+         auto_payouts.prepare_job_payouts(self.job.pk)
+         ManagedJob.objects.filter(pk=self.job.pk).update(status=ManagedJobStatus.DELIVERED)
+diff --git a/jobs/test_buyer_tracked_jobs.py b/jobs/test_buyer_tracked_jobs.py
+index e0c51a0..9fca814 100644
+--- a/jobs/test_buyer_tracked_jobs.py
++++ b/jobs/test_buyer_tracked_jobs.py
+@@ -360,6 +360,45 @@ class BuyerTrackedJobsTestCase(TestCase):
+         self._job(status=ManagedJobStatus.DELIVERED, delivered_at=timezone.now())
+         self.assertEqual(self._get().json()["results"][0]["state"], "delivered")
+ 
++    def test_delivery_timestamp_and_artwork_copy_are_explicit(self):
++        from jobs.buyer_tracking import _stage_note
++
++        delivered_at = timezone.now()
++        self._job(status=ManagedJobStatus.DELIVERED, delivered_at=delivered_at)
++        row = self._get().json()["results"][0]
++        self.assertEqual(row["status"], ManagedJobStatus.DELIVERED)
++        self.assertEqual(row["delivered_at"], delivered_at.isoformat())
++
++        self.assertEqual(
++            _stage_note(
++                current_key="artwork_check",
++                finishing_labels=[],
++                delivered=False,
++                artwork_received=True,
++                artwork_review_state="changes_requested",
++            ),
++            "Your manager requested artwork changes. Upload the revised artwork.",
++        )
++        self.assertEqual(
++            _stage_note(
++                current_key="artwork_check",
++                finishing_labels=[],
++                delivered=False,
++                artwork_received=True,
++                artwork_review_state="pending",
++            ),
++            "Artwork received — waiting for your manager to review.",
++        )
++        self.assertEqual(
++            _stage_note(
++                current_key="artwork_check",
++                finishing_labels=[],
++                delivered=False,
++                artwork_received=False,
++            ),
++            "Upload your artwork to continue.",
++        )
++
+     def test_non_buyer_roles_are_forbidden(self):
+         self._job()
+         for user in (self.manager, self.printer):
+diff --git a/jobs/test_phase9_artwork_confirmation.py b/jobs/test_phase9_artwork_confirmation.py
+index fea03a0..12d48f4 100644
+--- a/jobs/test_phase9_artwork_confirmation.py
++++ b/jobs/test_phase9_artwork_confirmation.py
+@@ -174,7 +174,7 @@ class Phase9ArtworkConfirmationTestCase(TestCase):
+     def test_requested_confirmation_blocks_dispatch(self):
+         request_client_artwork_confirmation(managed_job=self.managed_job, actor=self.manager)
+ 
+-        with self.assertRaisesMessage(ValidationError, "Client artwork confirmation is required before dispatch."):
++        with self.assertRaisesMessage(ValidationError, "The buyer must confirm the artwork before dispatch. Ask the buyer to review it in Printy."):
+             dispatch_job_to_shop(managed_job=self.managed_job, dispatched_by=self.manager)
+ 
+         self.assertFalse(JobAssignment.objects.filter(managed_job=self.managed_job).exists())
+diff --git a/quotes/messaging.py b/quotes/messaging.py
+index 89d55c9..7febf85 100644
+--- a/quotes/messaging.py
++++ b/quotes/messaging.py
+@@ -75,6 +75,13 @@ def _default_subject(*, quote_request, message_type: str, recipient_role: str =
+     is_client_recipient = recipient_role == QuoteRequestMessage.RecipientRole.CLIENT
+     actor = CLIENT_ACTOR if is_client_recipient else "ops" # Ops or Shop see raw name
+     shop_name = project_identity(raw_shop_name, actor=actor)
++    if (
++        is_client_recipient
++        and message_type == QuoteRequestMessage.MessageType.QUOTE_RESPONSE_SENT
++    ):
++        from quotes.sender_identity import quote_sender_name
++
++        shop_name = quote_sender_name(quote_request)
+ 
+     client_name = _client_label_for_recipient(
+         quote_request=quote_request, recipient_role=recipient_role, recipient=recipient
+@@ -196,6 +203,15 @@ def _build_email_payload(message):
+     is_client_recipient = message.recipient_role == QuoteRequestMessage.RecipientRole.CLIENT
+     actor = CLIENT_ACTOR if is_client_recipient else "ops"
+     shop_name = project_identity(raw_shop_name, actor=actor)
++    subject = message.subject
++    if (
++        is_client_recipient
++        and message.message_type == QuoteRequestMessage.MessageType.QUOTE_RESPONSE_SENT
++    ):
++        from quotes.sender_identity import quote_sender_name
++
++        shop_name = quote_sender_name(quote_request, quote=quote)
++        subject = f"{shop_name} sent you a quote"
+     # Audit #3b: printers never see the client's identity, emails included.
+     is_shop_recipient = message.recipient_role in (
+         QuoteRequestMessage.RecipientRole.SHOP_OWNER,
+@@ -215,8 +231,8 @@ def _build_email_payload(message):
+ 
+     common = {
+         "brand_name": "Printy",
+-        "preheader": message.subject,
+-        "subject": message.subject,
++        "preheader": subject,
++        "subject": subject,
+         "greeting_name": "there" if is_shop_recipient else client_name,
+         "shop_name": shop_name,
+         "client_name": client_name,
+@@ -257,23 +273,23 @@ def _build_email_payload(message):
+         common["cta_url"] = f"{_frontend_base_url()}/app/buyer?tab=quote"
+         common.update(
+             {
+-                "headline": message.subject,
++                "headline": subject,
+                 "greeting": f"Hello {common['client_name']},",
+-                "intro": "A shop responded to your request in Printy.",
++                "intro": f"{common['shop_name']} responded to your request in Printy.",
+                 "summary_rows": [
+-                    {"label": "Shop", "value": common["shop_name"]},
++                    {"label": "Quote from", "value": common["shop_name"]},
+                     {"label": "Quoted amount", "value": _quote_price_text(quote)},
+                     {"label": "Turnaround", "value": quote.turnaround_label or quote.human_ready_text or "To be confirmed"},
+                     {"label": "Included specs", "value": _list_text(snapshot.get("confirmed_specs"))},
+                     {"label": "Needs confirmation", "value": _list_text(snapshot.get("needs_confirmation"))},
+-                    {"label": "Shop note", "value": quote.note or "No extra note"},
++                    {"label": "Quote note", "value": quote.note or "No extra note"},
+                 ],
+                 "cta_label": "View quote",
+                 "support_copy": "Nothing is final until you accept a quote.",
+             }
+         )
+         return {
+-            "subject": message.subject,
++            "subject": subject,
+             "html_template": "emails/quotes/quote_response_sent.html",
+             "text_template": "emails/quotes/quote_response_sent.txt",
+             "context": common,
+diff --git a/quotes/sender_identity.py b/quotes/sender_identity.py
+new file mode 100644
+index 0000000..3db82e5
+--- /dev/null
++++ b/quotes/sender_identity.py
+@@ -0,0 +1,39 @@
++"""Public quote-sender identity for the client-facing conversation.
++
++This helper deliberately does not change the shop/participant projections used
++by printer and public views. It reuses the established manager-ownership rule,
++so direct-shop routing and the Printy queue never appear as personal senders.
++"""
++
++from __future__ import annotations
++
++from api.visibility import project_client_counterparty_name, resolve_topology_mode_for_quote_request
++
++
++def effective_quote_sender(quote_request):
++    """Return the effective manager using the canonical ownership service."""
++    from quotes.manager_ownership import effective_manager
++
++    return effective_manager(quote_request)
++
++
++def quote_sender_name(quote_request, *, quote=None) -> str:
++    """Public counterparty name for client-facing quote messages.
++
++    An unassigned/direct-shop request retains the existing projected shop name.
++    No shop identity or public-matching behaviour is changed for other actors.
++    """
++    from quotes.manager_ownership import manager_display_name
++
++    name = manager_display_name(effective_quote_sender(quote_request))
++    if name:
++        return name
++    shop = getattr(quote_request, "shop", None)
++    snapshot = getattr(quote_request, "request_snapshot", None)
++    response_snapshot = getattr(quote, "response_snapshot", None)
++    return project_client_counterparty_name(
++        fallback_name=getattr(shop, "name", None),
++        topology_mode=resolve_topology_mode_for_quote_request(quote_request),
++        request_snapshot=snapshot if isinstance(snapshot, dict) else None,
++        response_snapshot=response_snapshot if isinstance(response_snapshot, dict) else None,
++    )
+diff --git a/quotes/services_workflow.py b/quotes/services_workflow.py
+index dc189ae..87a4476 100644
+--- a/quotes/services_workflow.py
++++ b/quotes/services_workflow.py
+@@ -1149,11 +1149,9 @@ def create_quote_response(*, quote_request: QuoteRequest, shop, user, status: st
+ 
+     share_link = None
+     if status != QuoteOfferStatus.PENDING:
+-        sender_name = project_identity(
+-            getattr(shop, "name", None),
+-            actor=CLIENT_ACTOR,
+-            topology_mode=resolve_topology_mode_for_quote_request(quote_request),
+-        )
++        from quotes.sender_identity import quote_sender_name
++
++        sender_name = quote_sender_name(quote_request, quote=response)
+         # Create share link for client visibility
+         share_link = _ensure_share_link(response, user=user)
+ 
+@@ -1169,7 +1167,7 @@ def create_quote_response(*, quote_request: QuoteRequest, shop, user, status: st
+             message_type=QuoteRequestMessage.MessageType.QUOTE_RESPONSE_SENT,
+             direction=QuoteRequestMessage.Direction.INBOUND,
+             subject=f"{sender_name} sent a quote",
+-            body=note or "A shop sent you a quote in Printy.",
++            body=note or f"{sender_name} sent you a quote in Printy.",
+             metadata={
+                 "status": quote_request.status, 
+                 "quote_status": status, 
+@@ -1272,11 +1270,9 @@ def update_quote_response(
+ 
+     share_link = None
+     if status != QuoteOfferStatus.PENDING:
+-        sender_name = project_identity(
+-            getattr(response.shop, "name", None),
+-            actor=CLIENT_ACTOR,
+-            topology_mode=resolve_topology_mode_for_quote_request(quote_request),
+-        )
++        from quotes.sender_identity import quote_sender_name
++
++        sender_name = quote_sender_name(quote_request, quote=response)
+         # Create or update share link for client visibility
+         share_link = _ensure_share_link(
+             response,
+@@ -1295,7 +1291,7 @@ def update_quote_response(
+             message_type=QuoteRequestMessage.MessageType.QUOTE_RESPONSE_SENT,
+             direction=QuoteRequestMessage.Direction.INBOUND,
+             subject=f"{sender_name} sent a quote",
+-            body=response.note or "A shop updated your quote in Printy.",
++            body=response.note or f"{sender_name} updated your quote in Printy.",
+             metadata={
+                 "status": quote_request.status, 
+                 "quote_status": status, 
+diff --git a/templates/emails/quotes/quote_response_sent.txt b/templates/emails/quotes/quote_response_sent.txt
+index 1039d68..c8fca98 100644
+--- a/templates/emails/quotes/quote_response_sent.txt
++++ b/templates/emails/quotes/quote_response_sent.txt
+@@ -3,12 +3,12 @@
+ {{ greeting }}
+ {{ intro }}
+ 
+-Shop: {{ shop_name }}
++Quote from: {{ shop_name }}
+ Quoted amount: {{ summary_rows.1.value }}
+ Turnaround: {{ summary_rows.2.value }}
+ Included specs: {{ summary_rows.3.value }}
+ Needs confirmation: {{ summary_rows.4.value }}
+-Shop note: {{ summary_rows.5.value }}
++Quote note: {{ summary_rows.5.value }}
+ 
+ {{ support_copy }}
+ {{ cta_label }}: {{ cta_url }}
+diff --git a/tests/test_partner_job_dispatch_contract.py b/tests/test_partner_job_dispatch_contract.py
+index bae96ca..e2aa8b8 100644
+--- a/tests/test_partner_job_dispatch_contract.py
++++ b/tests/test_partner_job_dispatch_contract.py
+@@ -346,7 +346,7 @@ class PartnerJobDispatchContractTestCase(TestCase):
+         self.assertEqual(response.status_code, 400)
+         self.assertEqual(
+             response.json()["detail"],
+-            "Client artwork confirmation is required before dispatch.",
++            "The buyer must confirm the artwork before dispatch. Ask the buyer to review it in Printy.",
+         )
+         self.assertEqual(JobAssignment.objects.count(), 0)
+ 
+@@ -365,7 +365,7 @@ class PartnerJobDispatchContractTestCase(TestCase):
+         self.assertEqual(response.status_code, 400)
+         self.assertEqual(
+             response.json()["detail"],
+-            "Client requested artwork changes before dispatch.",
++            "The buyer requested artwork changes. Review the requested changes before dispatching.",
+         )
+         self.assertEqual(JobAssignment.objects.count(), 0)
+ 

@@ -1,0 +1,194 @@
+diff --git a/api/dashboard_views.py b/api/dashboard_views.py
+--- a/api/dashboard_views.py
++++ b/api/dashboard_views.py
+@@ -58,7 +58,7 @@
+ from payments.services import create_payment_for_quote, initiate_stk_push, normalize_mpesa_phone
+ from quotes.choices import QuoteStatus
+ from quotes.guardrails import calculate_quote_expiry, validate_partner_markup_amount
+-from quotes.models import QuoteRequest, Quote
++from quotes.models import QuoteRequest, Quote, QuoteRequestMessage
+ from quotes.status_normalization import normalize_quote_response_status, quote_response_status_label
+ from quotes.partner_services import apply_revised_quantity, respond_to_assigned_quote_request
+ from quotes.speed_offer import build_speed_offer_rows, buyer_speed_options_from_snapshot
+@@ -728,6 +728,43 @@
+             "unread_notifications": self._unread_notifications(user),
+         }
+ 
++    def _manager_unread_messages(self, user) -> int:
++        """Count unread conversations visible to this manager, not notifications.
++
++        Quote conversations and job conversations share one message table. Keep
++        their existing visibility rules here so the dashboard badge agrees with
++        the inbox instead of counting every message addressed to the user.
++        """
++        requests = QuoteRequest.objects.filter(
++            Q(created_by=user)
++            | Q(on_behalf_of=user)
++            | Q(assigned_manager=user)
++            | Q(created_by_manager=user)
++            | Q(managed_jobs__broker=user)
++        ).distinct()
++        quote_unread = QuoteRequestMessage.objects.filter(
++            quote_request__in=requests,
++            managed_job__isnull=True,
++            recipient=user,
++            read_at__isnull=True,
++            message_type=QuoteRequestMessage.MessageType.QUOTE_CONVERSATION,
++        ).exclude(sender=user).count()
++
++        # A partner can open job messages only for jobs brokered by them. Match
++        # visible_messages(): legacy rows without audience visibility are not
++        # part of either job conversation.
++        job_ids = ManagedJob.objects.filter(broker=user).values_list("id", flat=True)
++        job_unread = QuoteRequestMessage.objects.filter(
++            managed_job_id__in=job_ids,
++            recipient=user,
++            read_at__isnull=True,
++            visibility__in=[
++                QuoteRequestMessage.JobVisibility.CLIENT_MANAGER,
++                QuoteRequestMessage.JobVisibility.MANAGER_PRINTER,
++            ],
++        ).count()
++        return quote_unread + job_unread
++
+     def _manager_counts(self, user) -> dict[str, int]:
+         requests = QuoteRequest.objects.filter(
+             Q(created_by=user) | Q(assigned_manager=user) | Q(managed_jobs__broker=user)
+@@ -756,6 +793,7 @@
+             ).count(),
+             "active_jobs": jobs.exclude(status__in=[ManagedJobStatus.COMPLETED, ManagedJobStatus.CANCELLED]).count(),
+             "unread_notifications": self._unread_notifications(user),
++            "unread_messages": self._manager_unread_messages(user),
+         }
+ 
+     def _shop_counts(self, user) -> dict[str, int]:
+diff --git a/api/test_manager_dashboard_unread.py b/api/test_manager_dashboard_unread.py
+new file mode 100644
+--- /dev/null
++++ b/api/test_manager_dashboard_unread.py
+@@ -0,0 +1,125 @@
++"""Manager dashboard unread-message aggregate tests."""
++
++from django.test import TestCase, override_settings
++from django.utils import timezone
++from rest_framework.test import APIClient
++
++from accounts.models import User, UserProfile
++from jobs.choices import ManagedJobStatus
++from jobs.models import ManagedJob
++from quotes.models import QuoteRequest, QuoteRequestMessage
++from shops.models import Shop
++
++
++@override_settings(PASSWORD_HASHERS=["django.contrib.auth.hashers.MD5PasswordHasher"])
++class ManagerDashboardUnreadTests(TestCase):
++    def setUp(self):
++        self.manager = User.objects.create_user(
++            email="dashboard-manager@example.com", password="pass", role=User.Role.PARTNER, name="Manager One"
++        )
++        self.other_manager = User.objects.create_user(
++            email="dashboard-other-manager@example.com", password="pass", role=User.Role.PARTNER, name="Manager Two"
++        )
++        self.buyer = User.objects.create_user(
++            email="dashboard-buyer@example.com", password="pass", role=User.Role.CLIENT, name="Buyer"
++        )
++        self.printer = User.objects.create_user(
++            email="dashboard-printer@example.com", password="pass", role=User.Role.PRODUCTION, name="Printer"
++        )
++        UserProfile.objects.update_or_create(
++            user=self.manager, defaults={"manager_verified": True, "broker_profile_active": True}
++        )
++        self.shop = Shop.objects.create(owner=self.printer, name="Dashboard Press", slug="dashboard-press", is_active=True)
++        self.request = QuoteRequest.objects.create(
++            created_by=self.buyer,
++            assigned_manager=self.manager,
++            status="submitted",
++            customer_name="Buyer",
++            customer_email="dashboard-buyer@example.com",
++        )
++        self.job = ManagedJob.objects.create(
++            title="Cards",
++            managed_reference="MJ-DASH-0001",
++            client=self.buyer,
++            broker=self.manager,
++            assigned_shop=self.shop,
++            source_quote_request=self.request,
++            status=ManagedJobStatus.PAYMENT_CONFIRMED,
++            payment_status="confirmed",
++        )
++        # This job is visible through the source request, but its messages are
++        # not visible to the manager who does not broker it.
++        self.other_job = ManagedJob.objects.create(
++            title="Other job",
++            managed_reference="MJ-DASH-0002",
++            client=self.buyer,
++            broker=self.other_manager,
++            assigned_shop=self.shop,
++            source_quote_request=self.request,
++            status=ManagedJobStatus.PAYMENT_CONFIRMED,
++            payment_status="confirmed",
++        )
++
++    def counts(self, user=None):
++        api = APIClient()
++        api.force_authenticate(user or self.manager)
++        response = api.get("/api/dashboard/counts/", HTTP_X_PRINTY_ACTIVE_ROLE="partner")
++        self.assertEqual(response.status_code, 200, response.content)
++        return response.data["counts"]
++
++    def message(self, **changes):
++        values = {
++            "quote_request": self.request,
++            "sender": self.buyer,
++            "recipient": self.manager,
++            "sender_role": QuoteRequestMessage.SenderRole.CLIENT,
++            "recipient_role": QuoteRequestMessage.RecipientRole.MANAGER,
++            "message_type": QuoteRequestMessage.MessageType.QUOTE_CONVERSATION,
++            "direction": QuoteRequestMessage.Direction.INBOUND,
++            "body": "A real conversation message",
++        }
++        values.update(changes)
++        return QuoteRequestMessage.objects.create(**values)
++
++    def test_counts_only_visible_unread_quote_and_job_conversations(self):
++        self.assertEqual(self.counts()["unread_messages"], 0)
++        self.message()
++        job_message = self.message(
++            managed_job=self.job,
++            visibility=QuoteRequestMessage.JobVisibility.CLIENT_MANAGER,
++            stage="production",
++        )
++        self.message(
++            managed_job=self.job,
++            visibility=QuoteRequestMessage.JobVisibility.MANAGER_PRINTER,
++            sender=self.printer,
++            sender_role=QuoteRequestMessage.SenderRole.PRINTER,
++            stage="production",
++        )
++        # Blank visibility is not part of a job conversation.
++        self.message(managed_job=self.job, visibility="")
++        # Another manager's job and another recipient are outside this count.
++        self.message(
++            managed_job=self.other_job,
++            recipient=self.other_manager,
++            visibility=QuoteRequestMessage.JobVisibility.CLIENT_MANAGER,
++        )
++        self.message(
++            managed_job=self.job,
++            recipient=self.buyer,
++            recipient_role=QuoteRequestMessage.RecipientRole.CLIENT,
++            visibility=QuoteRequestMessage.JobVisibility.CLIENT_MANAGER,
++        )
++        self.message(message_type=QuoteRequestMessage.MessageType.SYSTEM_NOTICE)
++        self.assertEqual(self.counts()["unread_messages"], 3)
++
++        job_message.read_at = timezone.now()
++        job_message.save(update_fields=["read_at", "updated_at"])
++        self.assertEqual(self.counts()["unread_messages"], 2)
++
++    def test_the_aggregate_is_manager_only(self):
++        api = APIClient()
++        api.force_authenticate(self.buyer)
++        response = api.get("/api/dashboard/counts/", HTTP_X_PRINTY_ACTIVE_ROLE="client")
++        self.assertEqual(response.status_code, 200, response.content)
++        self.assertNotIn("unread_messages", response.data["counts"])

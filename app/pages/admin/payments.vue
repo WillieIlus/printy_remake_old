@@ -10,6 +10,16 @@ const toast = useToast()
 const key = (g: any) => `${g.recipient_id}-${g.currency}`
 const reasons = (list: any[] = []) => [...new Set(list.map(b => b.detail || words(b.code)))].join(' ')
 const jobBlockers = (j: any) => reasons([...(j.blockers || []), ...(j.payees || []).flatMap((p: any) => p.blockers || [])])
+const unsafeExternalCodes = new Set([
+  'dispute_open', 'lateness_hold', 'payout_on_hold', 'payout_processing',
+  'payout_needs_review', 'payout_released', 'payout_cancelled',
+  'custody_not_held', 'payment_not_verified', 'job_not_completed',
+])
+function externalBlocked(g: any) {
+  const rowStatusBlocked = (g.lines || []).some((line: any) => ['processing', 'needs_review'].includes(line.status))
+  const blockerBlocked = (g.blockers || []).some((blocker: any) => unsafeExternalCodes.has(blocker.code))
+  return rowStatusBlocked || blockerBlocked
+}
 
 async function execute(body: Record<string, any>, question: string) {
   if (!window.confirm(question)) return
@@ -20,6 +30,10 @@ async function execute(body: Record<string, any>, question: string) {
   run.reload()
 }
 async function markPaid(g: any) {
+  if (externalBlocked(g)) {
+    toast.show('Resolve the listed dispute, hold, payment, or in-flight payout blocker before recording an external transfer.', 'error')
+    return
+  }
   if (!window.confirm(`Record ${money(g.total, g.currency)} to ${g.recipient_name} as already paid outside Printy?`)) return
   if (await act(() => api('admin/payout-run/mark-paid-externally/', { method: 'POST', body: { payout_ids: g.payout_ids, reference: references[key(g)] } }), 'Payment recorded.')) run.reload()
 }
@@ -44,11 +58,12 @@ async function markPaid(g: any) {
             <div class="flex justify-between gap-3"><b class="text-ink">{{ g.recipient_name }}</b><b class="tabular-nums text-ink">{{ money(g.total, g.currency) }}</b></div>
             <p class="text-sm text-muted">{{ g.lines.map((l: any) => l.job_code).join(', ') }} · {{ g.recipient_phone || 'No phone number' }}</p>
             <p v-if="g.blockers.length" class="mt-2 text-sm text-danger">{{ reasons(g.blockers) }}</p>
+            <p v-if="externalBlocked(g)" class="mt-2 text-sm text-danger">Resolve the listed money-safety blocker before recording an external transfer.</p>
             <div class="mt-3 flex flex-wrap items-center gap-2">
               <button type="button" class="btn btn-primary" :disabled="busy || !g.executable" @click="execute({ payout_ids: g.payout_ids }, `Send ${money(g.total, g.currency)} to ${g.recipient_name} with M-Pesa?`)">Pay with M-Pesa</button>
               <form class="flex flex-wrap gap-2" @submit.prevent="markPaid(g)">
                 <input v-model="references[key(g)]" class="field max-w-[220px]" aria-label="Transfer reference" placeholder="Transfer reference" required>
-                <button class="btn btn-quiet" :disabled="busy">Mark as paid outside Printy</button>
+                <button class="btn btn-quiet" :disabled="busy || externalBlocked(g)">Mark as paid outside Printy</button>
               </form>
             </div>
           </li>

@@ -1,12 +1,21 @@
 <script setup lang="ts">
-import { Bell, BriefcaseBusiness, CircleDollarSign, ClipboardList, FileText, Home, Menu, MessageCircle, PackageCheck, Printer, Scale, Settings2, ShieldCheck, Store, UserRound, X } from 'lucide-vue-next'
+import { Bell, BriefcaseBusiness, CircleDollarSign, ClipboardList, FileText, Home, Menu, MessageCircle, PackageCheck, Printer, RefreshCw, Scale, Settings2, ShieldCheck, Store, UserRound, X } from 'lucide-vue-next'
 import type { UiRole } from '~/composables/useAuth'
 
 const route = useRoute()
 const auth = useAuth()
 const open = ref(false)
-const { unread } = useLive()
-const { poll } = startLive()
+const { unread, connection } = useLive()
+const live = startLive()
+const connectionLabel = computed(() => connection.value === 'live' ? 'Live'
+  : connection.value === 'reconnecting' ? 'Reconnecting'
+    : connection.value === 'offline' ? 'Offline' : 'Connecting')
+const refreshingLive = ref(false)
+async function refreshLive() {
+  if (refreshingLive.value) return
+  refreshingLive.value = true
+  try { await live.refresh() } finally { refreshingLive.value = false }
+}
 const section = computed(() => (route.path.split('/')[1] || 'buyer') as UiRole)
 const TITLES: Record<UiRole, string> = { buyer: 'Your Printy workspace', manager: 'Manager workspace', printer: 'Production desk', admin: 'Operations overview' }
 const ROLE_LABEL: Record<UiRole, string> = { buyer: 'Buyer view', manager: 'Manager view', printer: 'Printer view', admin: 'Admin view' }
@@ -20,7 +29,7 @@ const items = computed(() => MENUS[section.value].map(([label, path, icon]) => (
 const isActive = (to: string) => route.path === to || (to !== `/${section.value}` && route.path.startsWith(`${to}/`))
 const me = computed(() => auth.user.value?.name || auth.user.value?.email)
 
-watch(() => route.path, () => { open.value = false; poll() })
+watch(() => route.path, () => { open.value = false })
 
 function change(event: Event) {
   const next = (event.target as HTMLSelectElement).value as UiRole
@@ -59,7 +68,9 @@ function change(event: Event) {
           <button type="button" class="btn btn-secondary btn-icon lg:hidden" aria-label="Open navigation" @click="open = true"><Menu :size="20" /></button>
           <span class="hidden text-xs font-semibold text-copy sm:block">{{ TITLES[section] }}</span>
         </div>
-        <div class="flex items-center gap-3">
+        <div class="flex items-center gap-2 sm:gap-3">
+          <span class="whitespace-nowrap text-xs font-semibold text-muted" role="status" aria-live="polite">{{ connectionLabel }}</span>
+          <button type="button" class="btn btn-secondary h-9 min-h-9 px-2.5 py-1 text-xs" :disabled="refreshingLive" aria-label="Refresh live updates" @click="refreshLive"><RefreshCw :size="15" :class="{ 'animate-spin': refreshingLive }" /><span class="hidden sm:inline">Refresh</span></button>
           <select v-if="auth.roles.value.length > 1" class="field h-9 min-h-9 w-[145px] py-1 text-xs" aria-label="Switch workspace" :value="section" @change="change">
             <option v-for="r in auth.roles.value" :key="r" :value="r">{{ ROLE_LABEL[r] }}</option>
           </select>
@@ -72,5 +83,6 @@ function change(event: Event) {
         <slot />
       </main>
     </div>
+    <BuyerRevisionDialog v-if="section === 'buyer'" />
   </div>
 </template>

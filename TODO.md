@@ -47,6 +47,37 @@ Still open:
 1. **The manager cannot see the finished work on the page.** The check assumes that they look at it in the
    shop. The backend can store proof files, but this app has no place where a printer adds a photo.
 
+## Manager ownership backend
+
+- [ ] Apply `backend-patches/printy_api-manager-ownership.patch` after the
+      audit-remediation and guest-submission patches on the current backend main
+      baseline, then deploy it. See `docs/manager-ownership.md` for the validated
+      base, apply order, behavior and test evidence. It has not been applied to
+      production by this frontend branch.
+
+## Phone onboarding and earnings backend
+
+- [ ] Apply `backend-patches/printy_api-phone-onboarding-earnings.patch` after the
+      audit-remediation, guest-submission and manager-ownership patches on the
+      current backend main baseline, then deploy it through the normal backend
+      flow. See `docs/phone-onboarding-earnings.md` for behavior, local-only SMS
+      scope, apply order and test evidence. It has not been applied to production
+      by this frontend branch; no real SMS provider or payout date is promised.
+
+## Shared Redis and cache-backed runtime state
+
+- [ ] Apply `backend-patches/printy_api-shared-redis-cache.patch` after the
+      audit-remediation, guest-submission, manager-ownership and
+      phone-onboarding-earnings patches, then run its `mpesa_payments.0003`
+      migration through the normal backend deploy flow. See
+      `docs/shared-redis-cache.md` for the shared-counter/token/presence/cache
+      behavior, validation evidence and the real-Redis test limitation. It has
+      not been applied to production by this frontend branch.
+
+## Real-time reconciliation
+
+- [ ] Apply `backend-patches/printy_api-realtime.patch` after the validated copy-rewrite and shared-Redis prerequisite state, then deploy through the normal backend flow. It adds authenticated SSE, typing, presence, and post-commit event publication with polling fallback. See `docs/realtime.md` for behavior, apply order, validation, and the real-Redis limitation. The frontend integration is in this branch; no production deployment has been performed.
+
 ## Calculator design (`/quote`)
 
 - [ ] Add the Aglet Sans files to `public/fonts/` and `url()` sources to
@@ -61,10 +92,15 @@ Still open:
       `tests/e2e/` (page loads, list rows opening their record, chat, handover code, problem actions, quality check, phone number and money), which CI does not run. The four-role journey spec is skipped.
 - [ ] Have someone who owns the legal text check `/terms`, `/privacy` and `/help`. They were copied
       unchanged from `printy_ui` (version 2.0) and may describe it rather than this app.
-- [ ] Drafts: the backend can persist calculator drafts (`/api/calculator/drafts/`), so browser-tab
-      `sessionStorage` is no longer the only option. Decision: keep `sessionStorage` for guests and the
-      anonymous calculator; migrate signed-in users to server-side drafts in a follow-up. Multi-role
+- [x] Guest quote continuity: the calculator keeps a tab-scoped `sessionStorage` draft and a same-browser
+      `localStorage` mirror, saves real edits to a server-side guest draft, and claims that draft during
+      sign-up/sign-in. Authenticated buyers use `/api/calculator/drafts/`; `/quote?draft=<id>` restores the
+      product, specifications, location, notes, artwork, manager and speed on another device. Multi-role
       account switching stays in `localStorage` (it is not a demo switcher).
+- [ ] Apply `backend-patches/printy_api-guest-quote-submission.patch` to `printy_api` and deploy it. The
+      patch makes intake submission atomic and idempotent under retries and concurrent submissions; the
+      audit copy passed the full backend suite, but the production backend has not been changed by this
+      frontend branch. See `docs/guest-quote-continuity.md` for the browser matrix and login-gate inventory.
 
 ## Not yet tested
 

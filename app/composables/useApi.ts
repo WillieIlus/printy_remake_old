@@ -1,4 +1,6 @@
 import type { Ref } from 'vue'
+import { safeNextPath } from '~/utils/auth'
+import { apiErrorMessage } from '~/utils/errors'
 
 type Options = { method?: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE'; body?: any; query?: Record<string, any> }
 
@@ -54,25 +56,15 @@ export async function api<T = any>(path: string, options: Options = {}): Promise
     // The route guard decides whether this page needs a session.
     if (booting) throw error
     useState('authUser').value = null
-    await navigateTo('/auth/sign-in')
+    const next = safeNextPath(`${window.location.pathname}${window.location.search}${window.location.hash}`)
+    await navigateTo({ path: '/auth/sign-in', query: next ? { next } : {} })
     throw error
   }
 }
 
 /** Turns any backend error body into one readable sentence. */
 export function errorMessage(error: any): string {
-  const status = error?.response?.status
-  const data = error?.data
-  if (data && typeof data === 'object') {
-    const fields = data.field_errors && Object.keys(data.field_errors).length ? data.field_errors : null
-    if (fields) return Object.entries(fields).map(([k, v]) => `${k.replace(/_/g, ' ')}: ${[v].flat().join(' ')}`).join(' · ')
-    for (const key of ['detail', 'message', 'error', 'reason']) if (typeof data[key] === 'string' && data[key]) return data[key]
-    const parts = Object.entries(data).filter(([, v]) => Array.isArray(v) || typeof v === 'string')
-    if (parts.length) return parts.map(([k, v]) => (k === 'non_field_errors' ? '' : `${k.replace(/_/g, ' ')}: `) + [v].flat().join(' ')).join(' · ')
-  }
-  if (status === 429) return 'Too many attempts. Wait a moment and try again.'
-  if (!status || status >= 500) return 'Printy could not be reached. Please try again.'
-  return 'That did not work. Please try again.'
+  return apiErrorMessage(error)
 }
 
 /** Loads a resource in the browser and exposes loading, error and reload. */

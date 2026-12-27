@@ -114,7 +114,7 @@ useJobNews(id, reload)
             <DisputeForm :job-id="id" :disputed="row?.status === 'disputed'" @opened="reload" />
             <section class="app-surface role-info-card p-5">
               <h2 class="font-bold text-ink">Files</h2>
-              <ul class="role-display mt-2 space-y-1 rounded-lg p-3 text-sm"><li v-for="f in asList(files.data.value)" :key="f.id"><a :href="fileUrl(f.download_url)" class="text-action underline">{{ f.original_filename }}</a></li></ul>
+              <ul class="role-display mt-2 space-y-2 rounded-lg p-3 text-sm"><li v-for="f in asList(files.data.value)" :key="f.id"><FilePreviewLink :file="f" /></li></ul>
               <p v-if="!asList(files.data.value).length" class="mt-2 text-sm text-muted">No files yet.</p>
             </section>
             <section class="app-surface role-info-card p-5">

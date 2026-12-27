@@ -136,7 +136,7 @@ async function confirm() {
             <section class="app-surface role-info-card p-5">
               <h2 class="font-bold text-ink">Artwork and files</h2>
               <p v-if="job.artwork_status_label" class="mt-1 text-sm text-muted">{{ job.artwork_status_label }}</p>
-              <ul class="role-display mt-2 space-y-1 rounded-lg p-3 text-sm"><li v-for="f in asList(files.data.value)" :key="f.id"><a :href="fileUrl(f.download_url)" class="text-action underline">{{ f.original_filename }}</a> <span class="text-xs text-muted">v{{ f.version }}</span></li></ul>
+              <ul class="role-display mt-2 space-y-2 rounded-lg p-3 text-sm"><li v-for="f in asList(files.data.value)" :key="f.id"><FilePreviewLink :file="f" /> <span class="text-xs text-muted">v{{ f.version }}</span></li></ul>
             </section>
             <section v-if="history.length" class="app-surface role-info-card p-5">
               <h2 class="font-bold text-ink">History</h2>

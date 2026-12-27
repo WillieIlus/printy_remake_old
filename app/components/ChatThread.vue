@@ -3,6 +3,7 @@ import { ArrowLeft, ArrowUpRight, AtSign, Check, CheckCheck, Clock3, SendHorizon
 import { sendTyping, type Chat, type ChatMessage } from '~/composables/useChats'
 import { laterTimestamp, messageLifecycleLabel, messageLifecycleState } from '~/utils/messageLifecycle'
 import { messageReceiptKey } from '~/utils/realtime'
+import FilePreviewLink from '~/components/FilePreviewLink.vue'
 
 // One conversation: who it is with, the messages, and the box to write in.
 const props = defineProps<{ chat: Chat; busy?: boolean; link?: boolean; back?: boolean }>()
@@ -99,7 +100,7 @@ function mention() {
   <div class="chat-thread">
     <header class="chat-head">
       <button v-if="back" type="button" class="chat-tool md:hidden" aria-label="Back to all chats" @click="emit('back')"><ArrowLeft :size="19" /></button>
-      <ChatAvatar :name="name" :src="person?.avatar_url" :online="person?.online" :size="46" />
+      <ChatAvatar :name="name" :src="person?.avatar_url" :online="person?.online" :size="46" preview />
       <div class="min-w-0 flex-1">
         <p class="truncate text-[16px] font-semibold text-[#14161c]">{{ name }}</p>
         <p class="truncate text-xs text-[#5f6575]"><span v-if="presence" :class="person?.online ? 'font-semibold text-[#17803d]' : ''">{{ presence }}</span><template v-if="presence && chat.topic"> · </template>{{ chat.topic }}</p>
@@ -109,6 +110,12 @@ function mention() {
     </header>
     <div ref="scroller" class="chat-log" role="log" aria-live="polite" :aria-label="`Messages with ${name}`" tabindex="0">
       <p v-if="!allMessages.length" class="m-auto max-w-[30ch] text-center text-sm text-[#5f6575]">{{ chat.canReply ? `No messages yet. Write to ${name} below.` : 'No messages yet.' }}</p>
+      <div v-if="chat.files?.length" class="mx-3 my-3 rounded-lg border border-line bg-white/70 p-3">
+        <p class="mb-2 text-[11px] font-bold uppercase tracking-wide text-[#5f6575]">Shared files</p>
+        <ul class="space-y-1.5">
+          <li v-for="(file, index) in chat.files" :key="file.id || index"><FilePreviewLink :file="file" compact /></li>
+        </ul>
+      </div>
       <template v-for="day in days" :key="day.label">
         <p class="chat-day">{{ day.label }}</p>
         <div v-for="m in day.items" :key="m.id" :class="['chat-row', { mine: m.mine, 'is-pending': m.pending }]">
@@ -127,7 +134,12 @@ function mention() {
             </template>
             <template v-else><b>{{ m.name }}</b><time :datetime="m.at">{{ clock(m.at) }}</time></template>
           </p>
-          <p class="chat-bubble" :aria-busy="m.pending || undefined">{{ m.body }}</p>
+          <div class="chat-bubble" :aria-busy="m.pending || undefined">
+            <p v-if="m.body">{{ m.body }}</p>
+            <ul v-if="m.attachments?.length" class="mt-2 space-y-1.5 border-t border-black/10 pt-2">
+              <li v-for="(attachment, index) in m.attachments" :key="attachment.id || index"><FilePreviewLink :file="attachment" compact /></li>
+            </ul>
+          </div>
         </div>
       </template>
     </div>

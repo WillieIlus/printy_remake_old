@@ -99,8 +99,8 @@ async function withManager() {
             <section class="app-surface role-info-card p-5" :class="{ 'app-surface-success': q.artwork?.approved }">
               <h2 class="font-bold text-ink">Artwork</h2>
               <p class="mt-2 text-sm text-muted">{{ q.artwork?.approved ? 'Artwork approved.' : q.artwork?.review?.note || q.artwork?.reference || (q.artwork?.state === 'missing' ? 'No file received yet.' : words(q.artwork?.review?.state || q.artwork?.state)) }}</p>
-              <ul class="mt-2 text-sm"><li v-for="a in q.attachments" :key="a.id"><a :href="fileUrl(a.file_url || a.download_url || a.file)" class="text-action underline">{{ a.name || a.original_filename || 'Attached file' }}</a></li></ul>
-              <div v-if="beforeAccept || artworkDue" class="mt-4 flex flex-wrap gap-2"><FileInput :busy="busy" @file="upload" /><button v-if="beforeAccept" type="button" class="btn btn-quiet" :disabled="busy" @click="withManager">My manager already has it</button></div>
+              <ul class="mt-2 space-y-2 text-sm"><li v-for="a in q.attachments" :key="a.id"><FilePreviewLink :file="a" quote-attachment /></li></ul>
+              <div v-if="beforeAccept || artworkDue" class="mt-4 flex flex-wrap gap-2"><FileInput needs-you :busy="busy" @file="upload" /><button v-if="beforeAccept" type="button" class="btn btn-quiet" :disabled="busy" @click="withManager">My manager already has it</button></div>
             </section>
             <QuoteMessages v-if="response" class="order-last lg:order-none" :quote="q" role="buyer" @sent="reload" />
           </div>
@@ -153,7 +153,7 @@ async function withManager() {
             </section>
             <section class="app-surface role-info-card p-5" data-testid="request-ownership">
               <div class="flex items-center gap-4">
-                <ChatAvatar v-if="ownership.has_manager" :name="ownership.manager_name" :src="contacts[`quote:${id}`]?.avatar_url" :online="contacts[`quote:${id}`]?.online" :size="52" />
+                <ChatAvatar v-if="ownership.has_manager" :name="ownership.manager_name" :src="contacts[`quote:${id}`]?.avatar_url" :online="contacts[`quote:${id}`]?.online" :size="52" preview />
                 <div class="min-w-0">
                   <p class="mini-label">Who has your request</p>
                   <p class="font-bold text-ink">{{ ownership.manager_name || 'No manager assigned' }}</p>

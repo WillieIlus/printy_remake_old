@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { Upload } from 'lucide-vue-next'
+import FilePreviewLink from '~/components/FilePreviewLink.vue'
 
 const props = withDefaults(defineProps<{
   jobId: number
@@ -82,6 +83,7 @@ async function upload() {
     <p v-if="selected" class="role-display break-all rounded-lg px-3 py-2 text-sm" data-testid="selected-upload">
       Selected: {{ selected.name }}
     </p>
+    <FilePreviewLink v-if="selected" :file="selected" label="Preview selected file" compact />
     <label v-if="showNote" class="block">
       <span class="label">Note (optional)</span>
       <textarea v-model="note" class="field" rows="2" :disabled="working" />

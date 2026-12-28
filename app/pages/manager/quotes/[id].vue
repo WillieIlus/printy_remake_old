@@ -76,8 +76,52 @@ async function createShare() {
   share.value = await run(() => api(`quotes/${id}/share/`, { method: 'POST', body: {} })) || share.value
 }
 async function artwork(action: 'approve' | 'manager_holds' | 'request_changes') {
-  if (await run(() => api(`quote-requests/${id}/artwork/`, { method: 'POST', body: { action, note: artworkNote.value } }), 'Artwork decision saved.')) reload()
+  const ok = await run(() => api(`quote-requests/${id}/artwork/`, { method: 'POST', body: { action, note: artworkNote.value } }), 'Artwork decision saved.')
+  if (!ok) return
+  if (response.value?.id) {
+    const message = action === 'approve'
+      ? 'Approved'
+      : action === 'manager_holds'
+        ? 'I already hold the artwork file.'
+        : artworkNote.value.trim() ? `Changes requested: ${artworkNote.value.trim()}` : 'Changes requested on the artwork.'
+    await sendChat('manager', quoteChat('manager', q.value), message).catch(() => null)
+  }
+  reload()
 }
+
+type BreakdownItem = { key: string; label: string; unitLabel: string; side?: string; qty: number; unitPrice: number }
+const breakdown = ref<BreakdownItem[]>([])
+const breakdownSource = computed<any>(() => (
+  prepared.value?.preview_snapshot
+  || prepared.value?.pricing_snapshot
+  || response.value?.pricing_snapshot?.selected_shops?.[0]?.preview
+  || response.value?.pricing_snapshot
+  || q.value?.pricing_snapshot
+  || {}
+))
+function num(value: any): number {
+  const n = Number(value)
+  return Number.isFinite(n) && n >= 0 ? n : 0
+}
+watch(breakdownSource, (src) => {
+  if (!src) return
+  const paperQty = num(src.sheets ?? src.paper_sheets ?? src.paper_count ?? src.quantity ?? asked.value?.quantity ?? 0)
+  const paperUnit = num(src.paper_unit_price ?? src.sheet_price ?? src.paper_price_per_sheet ?? 0)
+  const lamQty = num(src.laminated_sheets ?? src.lamination_sheets ?? src.lamination_count ?? 0)
+  const lamUnit = num(src.lamination_unit_price ?? src.lamination_price_per_sheet ?? 0)
+  const lamSides = src.lamination_sides || src.lamination_type || ''
+  const finQty = num(src.finishing_qty ?? src.finishing_count ?? (num(src.finishing_cost) > 0 ? 1 : 0))
+  const finUnit = num(src.finishing_unit_price ?? src.finishing_cost ?? 0)
+  const cutQty = num(src.cutting_qty ?? src.cutting_count ?? (num(src.cutting_cost) > 0 ? 1 : 0))
+  const cutUnit = num(src.cutting_unit_price ?? src.cutting_cost ?? 0)
+  breakdown.value = [
+    { key: 'paper', label: 'Paper', unitLabel: 'sheets', qty: paperQty, unitPrice: paperUnit },
+    { key: 'lamination', label: 'Lamination', unitLabel: 'sheets', side: lamSides ? words(String(lamSides).toLowerCase()) : 'Single / Double', qty: lamQty, unitPrice: lamUnit },
+    { key: 'finishing', label: 'Finishing', unitLabel: 'pcs', qty: finQty, unitPrice: finUnit },
+    { key: 'cutting', label: 'Cutting', unitLabel: 'cuts', qty: cutQty, unitPrice: cutUnit },
+  ]
+}, { immediate: true })
+const breakdownTotal = computed(() => breakdown.value.reduce((sum, item) => sum + item.qty * item.unitPrice, 0))
 </script>
 <template>
   <AppShell>
@@ -140,7 +184,7 @@ async function artwork(action: 'approve' | 'manager_holds' | 'request_changes') 
               <h2 class="font-bold text-ink">Client has no account yet</h2>
               <p class="mt-2 break-all text-sm text-muted">Share this link so they can set a password: <NuxtLink :to="`/client-invite?token=${sent.client_invite_token || sent.claim_token}`" class="text-action underline">/client-invite?token={{ sent.client_invite_token || sent.claim_token }}</NuxtLink></p>
             </section>
-            <QuoteMessages v-if="response && (response.conversation?.length || shareable)" :quote="q" role="manager" @sent="detail.reload" />
+            <QuoteMessages v-if="response && (response.conversation?.length || shareable)" :quote="q" role="manager" :can-approve="!q.artwork?.approved && Boolean(q.attachments?.length)" @sent="detail.reload" @approve="artwork('approve')" />
             <section class="app-surface role-info-card p-5">
               <h2 class="font-bold text-ink">Artwork</h2>
               <p class="mt-2 text-sm text-muted">{{ q.artwork?.approved ? 'Approved.' : q.artwork?.reference || words(q.artwork?.review?.state || q.artwork?.state) }}</p>
@@ -172,16 +216,39 @@ async function artwork(action: 'approve' | 'manager_holds' | 'request_changes') 
             </section>
             <section class="app-surface role-info-card p-5">
               <h2 class="font-bold text-ink">Money</h2>
+              <div class="role-display mt-3 rounded-lg p-3 text-sm">
+                <p class="mb-2 text-xs font-semibold uppercase tracking-wide text-muted">Production breakdown</p>
+                <div class="space-y-2.5">
+                  <div v-for="item in breakdown" :key="item.key" class="flex flex-wrap items-center justify-between gap-2 border-b border-line/60 pb-2 last:border-b-0 last:pb-0">
+                    <div class="min-w-0">
+                      <p class="font-medium text-ink">{{ item.label }}<span v-if="item.key === 'lamination'" class="ml-1 text-[11px] font-normal text-muted">({{ item.side }})</span></p>
+                      <p class="text-[11px] text-muted">{{ money(item.unitPrice) }} / {{ item.unitLabel }}</p>
+                    </div>
+                    <div class="flex items-center gap-2">
+                      <select v-if="item.key === 'lamination'" v-model="item.side" class="field h-8! w-24! px-2! py-0! text-xs" aria-label="Lamination sides">
+                        <option value="Single sided">Single</option>
+                        <option value="Double sided">Double</option>
+                      </select>
+                      <input v-model.number="item.qty" type="number" min="0" step="1" class="field h-8! w-16! px-2! py-0! text-right text-xs tabular-nums" :aria-label="`${item.label} quantity`">
+                      <span class="w-16 text-right font-medium tabular-nums text-ink">{{ money(item.qty * item.unitPrice) }}</span>
+                    </div>
+                  </div>
+                </div>
+                <div v-if="breakdownTotal > 0" class="mt-2.5 flex justify-between border-t border-line pt-2 text-xs font-semibold text-ink">
+                  <span>Breakdown subtotal</span>
+                  <span class="tabular-nums">{{ money(breakdownTotal) }}</span>
+                </div>
+              </div>
               <dl class="role-display mt-3 space-y-1 rounded-lg p-3 text-sm">
                 <div class="flex justify-between"><dt class="text-muted">Client total</dt><dd class="font-bold text-ink">{{ money(q.client_total) }}</dd></div>
                 <div v-if="response?.speed?.label" class="flex justify-between gap-3"><dt class="text-muted">Speed</dt><dd class="text-right text-ink">{{ response.speed.label }}<span v-if="response.speed.turnaround_hours" class="block text-xs text-muted">about {{ response.speed.turnaround_hours }} working hours</span></dd></div>
                 <template v-if="q.printer_payout">
-                  <div class="flex justify-between"><dt class="text-muted">Printer gets</dt><dd>{{ money(q.printer_payout) }}</dd></div>
+                  <div class="flex justify-between"><dt class="text-muted">Printer gets</dt><dd>{{ money(breakdownTotal > 0 ? breakdownTotal : q.printer_payout) }}</dd></div>
                   <div class="flex justify-between"><dt class="text-muted">Printy fee</dt><dd>{{ money(q.printy_fee) }}</dd></div>
                   <div class="flex justify-between"><dt class="text-muted">You get</dt><dd class="font-bold text-ink">{{ money(q.manager_payout) }}</dd></div>
                 </template>
                 <template v-else>
-                  <div class="flex justify-between"><dt class="text-muted">Production</dt><dd>{{ money(q.production_cost) }}</dd></div>
+                  <div class="flex justify-between"><dt class="text-muted">Production</dt><dd>{{ money(breakdownTotal > 0 ? breakdownTotal : q.production_cost) }}</dd></div>
                   <div class="flex justify-between"><dt class="text-muted">Your margin</dt><dd>{{ money(q.manager_margin ?? q.gross_margin) }}</dd></div>
                 </template>
               </dl>

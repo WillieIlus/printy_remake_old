@@ -203,6 +203,7 @@ const needsYouCount = computed(() => {
 const summaryCards = computed(() => [
   { key: 'needs', label: 'Needs You', subtitle: 'Jobs needing action', value: needsYouCount.value, to: '/manager/jobs', icon: ClipboardList, tone: 'orange' },
   { key: 'active', label: 'In Progress', subtitle: 'Jobs active', value: activeJobCount(jobsResource.data.value ? jobs.value : null), to: '/manager/jobs', icon: Settings2, tone: 'charcoal' },
+  { key: 'quotes', label: 'Quotes Received', subtitle: 'Quote requests', value: quotesResource.data.value ? quotes.value.length : null, to: '/manager/quotes', icon: ClipboardList, tone: 'blue' },
   { key: 'completed', label: 'Completed', subtitle: 'Total completed', value: completedCount.value, to: '/manager/jobs', icon: CheckCircle2, tone: 'green' },
   { key: 'overdue', label: 'Overdue', subtitle: 'Needs attention', value: jobsResource.data.value ? jobs.value.filter((row) => isOverdue(row)).length : null, to: '/manager/jobs', icon: CircleAlert, tone: 'red' },
   { key: 'messages', label: 'Unread Notifications', subtitle: 'Unread', value: unreadNotificationCount(counts.data.value), to: '/manager/notifications', icon: MessageCircle, tone: 'purple' },

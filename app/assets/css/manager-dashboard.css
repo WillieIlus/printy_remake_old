@@ -119,7 +119,32 @@
 .manager-summary-card.tone-red .manager-summary-label { color: #C94040; }
 .manager-summary-card.tone-purple .manager-summary-icon { background: #8060D3; box-shadow: inset 0 1px 0 rgb(255 255 255 / .25), 0 7px 14px -9px rgb(128 96 211 / .8); }
 .manager-summary-card.tone-purple .manager-summary-label { color: #7152C2; }
+.manager-summary-card.tone-blue .manager-summary-icon { background: #2F6FED; box-shadow: inset 0 1px 0 rgb(255 255 255 / .25), 0 7px 14px -9px rgb(47 111 237 / .8); }
+.manager-summary-card.tone-blue .manager-summary-label { color: #2457BD; }
 .manager-counter { display: inline-block; animation: manager-counter-in 420ms cubic-bezier(.2,.8,.2,1) both; }
+
+/* Consistent Soft UI (Neumorphic) elevation across dashboard surfaces */
+.manager-reference .manager-summary-card:not(.tone-charcoal),
+.manager-reference .manager-panel {
+  border-color: rgb(255 255 255 / .75);
+  background: linear-gradient(145deg, #FCFAF6 0%, #F4F0E8 100%);
+  box-shadow: -6px -6px 14px rgb(255 255 255 / .88), 7px 9px 18px rgb(186 176 160 / .36), inset 1px 1px 0 #fff;
+}
+.manager-reference .manager-jobs-panel {
+  background: #EFEBE3;
+  box-shadow: inset 3px 3px 8px rgb(186 176 160 / .24), inset -2px -2px 6px rgb(255 255 255 / .7);
+}
+.manager-reference .manager-search {
+  border-color: transparent;
+  background: #F4F0E8;
+  box-shadow: inset 3px 3px 7px rgb(186 176 160 / .34), inset -3px -3px 7px rgb(255 255 255 / .9);
+}
+.manager-reference .manager-connection-pill,
+.manager-reference .manager-refresh-top {
+  border-color: rgb(255 255 255 / .7);
+  background: linear-gradient(145deg, #FCFAF6, #F2EDE4);
+  box-shadow: -3px -3px 7px rgb(255 255 255 / .85), 3px 4px 9px rgb(186 176 160 / .34), inset 1px 1px 0 #fff;
+}
 
 .manager-main-grid { display: grid; grid-template-columns: minmax(300px, .88fr) minmax(0, 1.12fr); gap: 0; align-items: stretch; }
 .manager-bottom-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; margin-top: 18px; }

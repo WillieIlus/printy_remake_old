@@ -215,7 +215,7 @@ onBeforeUnmount(() => {
             <button v-if="canPreview" type="button" class="btn btn-secondary" @click="retry">Try again</button>
           </div>
           <img v-else-if="kind === 'image' && objectUrl" :src="objectUrl" :alt="displayName" class="mx-auto max-h-[65vh] max-w-full object-contain">
-          <iframe v-else-if="kind === 'pdf' && objectUrl" :src="objectUrl" :title="displayName" sandbox="allow-same-origin" referrerpolicy="no-referrer" class="h-[65vh] min-h-96 w-full border-0 bg-white"></iframe>
+          <iframe v-else-if="kind === 'pdf' && objectUrl" :src="objectUrl" :title="displayName" referrerpolicy="no-referrer" class="h-[65vh] min-h-96 w-full border-0 bg-white"></iframe>
           <p v-else class="flex min-h-56 items-center justify-center text-sm text-muted">No preview is available.</p>
         </div>
 
@@ -223,6 +223,7 @@ onBeforeUnmount(() => {
           <button v-if="file" type="button" class="btn btn-secondary" @click="downloadLocal">Download original</button>
           <a v-else-if="originalUrl" :href="originalUrl" :download="displayName" target="_blank" rel="noopener" class="btn btn-secondary">Download original</a>
           <a v-if="objectUrl && kind === 'image'" :href="objectUrl" target="_blank" rel="noopener" class="btn btn-quiet">Open image in a new tab</a>
+          <a v-else-if="objectUrl && kind === 'pdf'" :href="objectUrl" target="_blank" rel="noopener" class="btn btn-quiet">Open PDF in a new tab</a>
           <button type="button" class="btn btn-primary" @click="close">Close</button>
         </footer>
       </div>

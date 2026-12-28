@@ -58,7 +58,7 @@ function downloadLocal() {
   <span :class="['inline-flex flex-wrap items-center gap-x-2 gap-y-1', compact ? 'text-xs' : 'text-sm']">
     <button v-if="canPreview" type="button" class="inline-flex items-center gap-2 text-action underline" :aria-label="`Preview ${details.name}`" aria-haspopup="dialog" @click.stop="open = true">
       <img v-if="thumbUrl" :src="thumbUrl" :alt="details.name" class="h-10 w-10 rounded-md border border-line bg-white object-cover">
-      <span>{{ label || details.name }}</span>
+      <span>{{ label || 'Preview artwork' }}</span>
     </button>
     <button v-if="details.localFile" type="button" class="text-xs text-action underline" @click.stop="downloadLocal">Download</button>
     <a v-else-if="downloadUrl" :href="downloadUrl" :download="details.name" target="_blank" rel="noopener" class="text-xs text-action underline" @click.stop>Download</a>

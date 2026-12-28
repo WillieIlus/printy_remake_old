@@ -6,8 +6,8 @@ import { messageReceiptKey } from '~/utils/realtime'
 import FilePreviewLink from '~/components/FilePreviewLink.vue'
 
 // One conversation: who it is with, the messages, and the box to write in.
-const props = defineProps<{ chat: Chat; busy?: boolean; link?: boolean; back?: boolean }>()
-const emit = defineEmits<{ send: [body: string, done: () => void, fail: () => void]; back: [] }>()
+const props = defineProps<{ chat: Chat; busy?: boolean; link?: boolean; back?: boolean; canApprove?: boolean }>()
+const emit = defineEmits<{ send: [body: string, done: () => void, fail: () => void]; back: []; approve: [] }>()
 const { contacts, typing, readReceipts, deliveredReceipts } = useLive()
 const person = computed(() => contacts.value[props.chat.key])
 const name = computed(() => person.value?.name || props.chat.name)
@@ -113,7 +113,10 @@ function mention() {
       <div v-if="chat.files?.length" class="mx-3 my-3 rounded-lg border border-line bg-white/70 p-3">
         <p class="mb-2 text-[11px] font-bold uppercase tracking-wide text-[#5f6575]">Shared files</p>
         <ul class="space-y-1.5">
-          <li v-for="(file, index) in chat.files" :key="file.id || index"><FilePreviewLink :file="file" compact /></li>
+          <li v-for="(file, index) in chat.files" :key="file.id || index" class="flex flex-wrap items-center justify-between gap-2">
+            <FilePreviewLink :file="file" compact />
+            <button v-if="canApprove" type="button" class="btn btn-primary min-h-7! px-2.5! py-1! text-[11px]" :disabled="busy" @click="emit('approve')">Approve</button>
+          </li>
         </ul>
       </div>
       <template v-for="day in days" :key="day.label">

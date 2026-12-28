@@ -19,6 +19,15 @@ describe('readable authentication and error copy', () => {
       .toBe(ERROR_COPY.passwordLength)
   })
 
+  it('explains every backend password policy rule in plain words', () => {
+    expect(apiErrorMessage({ response: { status: 400, data: { field_errors: { password: ['This password is too common.'] } } } }))
+      .toBe(ERROR_COPY.passwordCommon)
+    expect(apiErrorMessage({ response: { status: 400, data: { field_errors: { password: ['This password is entirely numeric.'] } } } }))
+      .toBe(ERROR_COPY.passwordNumeric)
+    expect(apiErrorMessage({ response: { status: 400, data: { field_errors: { password: ['The password is too similar to the email.'] } } } }))
+      .toBe(ERROR_COPY.passwordSimilar)
+  })
+
   it('uses a useful fallback for network and authorization failures', () => {
     expect(apiErrorMessage({ response: { status: 500 } })).toBe(ERROR_COPY.network)
     expect(apiErrorMessage({ response: { status: 403 } })).toContain('don\'t have access')

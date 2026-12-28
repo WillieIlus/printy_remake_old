@@ -2,12 +2,17 @@
 import { authTransitionQuery } from '~/utils/auth'
 import { PHONE_PATTERN } from '~/utils/format'
 import { newestQuoteDraft, quoteRegistrationFields, readQuoteDraft, writeQuoteDraft } from '~/utils/quoteDraft'
+import { normaliseReferralCode, storedReferralCode } from '~/utils/referral'
 
 const route = useRoute()
-// Invite links preselect the account type and carry the email already typed.
-const form = reactive({ name: '', email: String(route.query.email || ''), phone: '', password: '' })
-const preset = ({ manager: 'partner', printer: 'production' } as const)[String(route.query.role) as 'manager' | 'printer']
-const kind = ref<'client' | 'partner' | 'production'>(preset || 'client')
+// Invite links preselect the account type and carry the email already typed. Static builds render before the router holds the query, so these follow the route.
+const form = reactive({ name: '', email: '', phone: '', password: '' })
+const kind = ref<'client' | 'partner' | 'production'>('client')
+watch(() => route.query.email, (value) => { if (value && !form.email) form.email = String(value) }, { immediate: true })
+watch(() => route.query.role, (role) => {
+  const preset = ({ manager: 'partner', printer: 'production' } as const)[String(role) as 'manager' | 'printer']
+  if (preset) kind.value = preset
+}, { immediate: true })
 const done = ref<any>(null)
 const error = ref('')
 const { busy, run } = useAction()
@@ -20,9 +25,11 @@ async function create() {
     error.value = 'Enter a valid M-Pesa phone number, for example 0712 345 678.'
     return
   }
+  // The friend who shared the link is credited at sign-up; the backend ignores unknown or self codes.
+  const referralCode = normaliseReferralCode(route.query.ref) || storedReferralCode()
   done.value = await run(() => api(`auth/register/${kind.value}/`, {
     method: 'POST',
-    body: { ...form, ...quoteRegistrationFields(localDraft) },
+    body: { ...form, ...quoteRegistrationFields(localDraft), ...(referralCode ? { referral_code: referralCode } : {}) },
   }))
   // Registration claims the guest draft before the user verifies their email.
   // Remember its id so the calculator can update that row instead of making a
@@ -66,7 +73,11 @@ const registrationMessage = computed(() => {
         <input id="phone" v-model="form.phone" class="field" type="tel" inputmode="tel" autocomplete="tel" placeholder="07XX XXX XXX" required>
         <p class="mt-1 text-xs text-muted">We save this number as unverified. After signing in, verify it in Settings.</p>
       </div>
-      <div><label class="label" for="password">Password</label><input id="password" v-model="form.password" type="password" class="field" minlength="8" autocomplete="new-password" required></div>
+      <div>
+        <label class="label" for="password">Password</label>
+        <input id="password" v-model="form.password" type="password" class="field" minlength="8" autocomplete="new-password" aria-describedby="password-hint" required>
+        <p id="password-hint" class="mt-1 text-xs text-muted">At least 8 characters. Don't use only numbers, a common password, or your email address or name.</p>
+      </div>
       <p class="text-center text-xs text-muted">By creating an account you agree to the <NuxtLink to="/terms" target="_blank" class="underline">Terms</NuxtLink> and <NuxtLink to="/privacy" target="_blank" class="underline">Privacy notice</NuxtLink>.</p>
       <p v-if="error" class="text-sm text-danger" role="alert">{{ error }}</p>
       <button class="btn btn-primary w-full" :disabled="busy">{{ busy ? 'Creating…' : 'Create account' }}</button>

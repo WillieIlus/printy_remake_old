@@ -3,18 +3,19 @@ import { authTransitionQuery } from '~/utils/auth'
 import { ERROR_COPY } from '~/utils/errors'
 
 const route = useRoute()
-const key = String(route.query.key || '')
-const email = ref(String(route.query.email || ''))
+// Static builds render this page before the router holds the real query, so the key and email are read after mount.
+const key = ref('')
+const email = ref('')
 const data = ref<any>(null)
-const state = ref<'verifying' | 'verified' | 'error'>(key ? 'verifying' : 'error')
-const error = ref(key ? '' : 'This verification link is missing its confirmation key. Request a new verification email.')
+const state = ref<'verifying' | 'verified' | 'error'>('verifying')
+const error = ref('')
 const notice = ref('')
 const busy = ref(false)
 const resending = ref(false)
 const signInQuery = computed(() => authTransitionQuery(route.query as Record<string, any>, data.value?.email || email.value || route.query.email))
 
 async function verify() {
-  if (!key) {
+  if (!key.value) {
     state.value = 'error'
     error.value = 'This verification link is missing its confirmation key. Request a new verification email.'
     return
@@ -24,7 +25,7 @@ async function verify() {
   notice.value = ''
   busy.value = true
   try {
-    data.value = await api('auth/email/verify/', { method: 'POST', body: { key } })
+    data.value = await api('auth/email/verify/', { method: 'POST', body: { key: key.value } })
     state.value = 'verified'
   } catch (e) {
     state.value = 'error'
@@ -56,7 +57,12 @@ async function resend() {
   }
 }
 
-onMounted(verify)
+onMounted(async () => {
+  await useRouter().isReady()
+  key.value = String(route.query.key || '')
+  email.value = String(route.query.email || '')
+  await verify()
+})
 </script>
 
 <template>

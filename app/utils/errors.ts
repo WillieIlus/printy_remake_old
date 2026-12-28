@@ -1,6 +1,9 @@
 export const ERROR_COPY = {
   credentials: "We couldn't sign you in. Check your email and password, or create an account.",
   passwordLength: 'Use at least 8 characters for your password.',
+  passwordCommon: 'That password is too common. Choose something less guessable.',
+  passwordNumeric: "Your password can't be only numbers.",
+  passwordSimilar: 'Your password is too similar to your name or email. Choose a different password.',
   network: "We couldn't reach Printy. Check your connection and try again.",
   sessionCookie: "You're signed in, but this browser blocked the session cookie. Open Printy in a new tab to continue.",
   sessionExpired: 'Your session has expired. Sign in again to continue.',
@@ -26,7 +29,11 @@ export function readableErrorText(value: unknown): string {
     lower.includes('ensure this field has at least 8 characters')
     || lower.includes('this password is too short')
     || lower.includes('must contain at least 8 characters')
+    || lower.includes('at least 8 characters')
   ) return ERROR_COPY.passwordLength
+  if (lower.includes('too common')) return ERROR_COPY.passwordCommon
+  if (lower.includes('entirely numeric')) return ERROR_COPY.passwordNumeric
+  if (lower.includes('too similar')) return ERROR_COPY.passwordSimilar
   if (lower.includes('printy could not be reached') || lower.includes('network error') || lower.includes('failed to fetch') || lower.includes('fetch failed')) return ERROR_COPY.network
   if (lower.includes('your password was accepted') || lower.includes('browser did not keep you signed in')) return ERROR_COPY.sessionCookie
   if (

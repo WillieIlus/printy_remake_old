@@ -36,7 +36,7 @@ export interface HelpGroup {
 
 export const TERMS_PLAIN_WORDS = [
   'Printy connects you with verified print managers who run your job, and print shops that produce it.',
-  'Your payment is held by Printy and released only after the job is ready or completed and your payment is confirmed, or after a review.',
+  'Your payment is held by Printy and released only after the job is completed and your payment is confirmed, or after a review.',
   'The price is fixed when you accept a quote. A ready-by time becomes the job due date, but it stays an estimate, not a guarantee.',
   'Every stage is timed and tracked. Lateness is recorded and can affect how a payout is reviewed.',
 ] as const
@@ -178,7 +178,7 @@ export const TERMS_SECTIONS: LegalSection[] = [
       {
         kind: 'p',
         text:
-          'Release. Printy releases payouts manually after the job is ready or completed and your payment is confirmed, or after a dispute review under section 8. Payouts are made to the manager and printer payout records Printy holds. A payout can be placed on hold while a problem is reviewed.',
+          'Release. Printy releases payouts only after the job is completed - the buyer confirms handover with the handover code (or, where offered, the no-code confirmation), or Printy decides a dispute in favour of release on a delivered job under section 8 - and your payment is confirmed. Payouts are made to the manager and printer payout records Printy holds. A payout can be placed on hold while a problem is reviewed.',
       },
       {
         kind: 'p',
@@ -252,7 +252,7 @@ export const TERMS_SECTIONS: LegalSection[] = [
       {
         kind: 'p',
         text:
-          'If you do not confirm delivery, Printy does not treat the job as confirmed by a timer. Printy can review the job record and release funds once the job is ready or completed and payment is confirmed, unless a payout is on hold.',
+          'If you do not confirm delivery, Printy does not treat the job as confirmed by a timer. Printy can review the job record; for a delivered job, a dispute decision in favour of release records the job as completed and releases funds once payment is confirmed, unless a payout is on hold. A job that is only marked ready is never released.',
       },
     ],
   },
@@ -691,7 +691,7 @@ export const HELP_GROUPS: HelpGroup[] = [
       {
         question: 'What is Printy?',
         answer:
-          'A marketplace where verified print managers run your job and print shops produce it, with your payment held by Printy until the job is ready or completed and payment is confirmed.',
+          'A marketplace where verified print managers run your job and print shops produce it, with your payment held by Printy until the job is completed and payment is confirmed.',
       },
       {
         question: 'Why is the price an estimate?',

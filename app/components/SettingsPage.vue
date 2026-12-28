@@ -49,7 +49,11 @@ async function changePassword() {
       <form class="app-surface space-y-3 p-5" @submit.prevent="changePassword">
         <h2 class="font-bold text-ink">Change password</h2>
         <div><label class="label" for="pw-old">Current password</label><input id="pw-old" v-model="form.current_password" type="password" autocomplete="current-password" class="field" required></div>
-        <div><label class="label" for="pw-new">New password</label><input id="pw-new" v-model="form.new_password" type="password" autocomplete="new-password" class="field" minlength="8" required></div>
+        <div>
+      <label class="label" for="pw-new">New password</label>
+      <input id="pw-new" v-model="form.new_password" type="password" autocomplete="new-password" class="field" minlength="8" aria-describedby="pw-new-hint" required>
+      <p id="pw-new-hint" class="mt-1 text-xs text-muted">At least 8 characters. Don't use only numbers, a common password, or your email address or name.</p>
+    </div>
         <div><label class="label" for="pw-confirm">Confirm new password</label><input id="pw-confirm" v-model="form.confirm" type="password" autocomplete="new-password" class="field" minlength="8" required></div>
         <button class="btn btn-primary" :disabled="busy">Change password</button>
       </form>

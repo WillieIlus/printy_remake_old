@@ -117,6 +117,7 @@ async function withManager() {
               <template v-else>
                 <p class="role-display mt-2 rounded-lg px-3 py-2 text-3xl font-bold tabular-nums text-ink">{{ money(response.total) }}</p>
                 <p v-if="response.per_piece" class="text-xs text-muted">{{ money(response.per_piece) }} each</p>
+                <p v-if="response.speed?.label" class="mt-1 text-sm text-muted" data-testid="quote-speed">Speed: {{ response.speed.label }}<span v-if="response.speed.turnaround_hours"> · ready in about {{ response.speed.turnaround_hours }} working hours</span></p>
                 <p v-if="priceChange" class="mt-3 rounded-lg border border-line bg-canvas p-3 text-sm text-ink" role="status">Your manager changed the price from <span class="tabular-nums">{{ money(priceChange.price_updated_old_total) }}</span> to <b class="tabular-nums">{{ money(priceChange.price_updated_new_total) }}</b>.</p>
                 <p v-if="newDate" class="mt-3 rounded-lg border border-line bg-canvas p-3 text-sm text-ink" role="status">Your manager changed the date. It will be ready by <b>{{ dateTime(newDate) }}</b>.</p>
                 <p v-if="response.status === 'rejected'" class="mt-3 text-sm text-ink">You declined this quote.</p>

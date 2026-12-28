@@ -15,7 +15,11 @@ async function claim() {
   <AuthCard title="Claim your Printy account" intro="Your print manager created an order for you. Set a password to see and pay it online.">
     <form class="space-y-4" @submit.prevent="claim">
       <div><label class="label" for="i-name">Your name</label><input id="i-name" v-model="name" class="field" autocomplete="name"></div>
-      <div><label class="label" for="i-pw">Password</label><input id="i-pw" v-model="password" type="password" class="field" minlength="8" autocomplete="new-password" required></div>
+      <div>
+      <label class="label" for="i-pw">Password</label>
+      <input id="i-pw" v-model="password" type="password" class="field" minlength="8" autocomplete="new-password" aria-describedby="i-pw-hint" required>
+      <p id="i-pw-hint" class="mt-1 text-xs text-muted">At least 8 characters. Don't use only numbers, a common password, or your email address or name.</p>
+    </div>
       <button class="btn btn-primary w-full" :disabled="busy">Create my account</button>
     </form>
   </AuthCard>

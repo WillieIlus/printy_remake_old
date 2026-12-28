@@ -29,7 +29,6 @@ const newQuantity = computed(() => (quantity.value && quantity.value !== asked.v
 // Prices belong to one quantity. A new one has to be priced again.
 watch(quantity, () => { options.value = null; prepared.value = null })
 const share = ref<{ share_url: string; whatsapp_text: string } | null>(null)
-const toast = useToast()
 const shareable = computed(() => ['sent', 'revised', 'modified', 'accepted'].includes(response.value?.status))
 const reload = () => Promise.all([detail.reload(), card.reload()])
 useQuoteNews(id, reload)
@@ -75,10 +74,6 @@ async function decline() {
 }
 async function createShare() {
   share.value = await run(() => api(`quotes/${id}/share/`, { method: 'POST', body: {} })) || share.value
-}
-async function copyShare() {
-  try { await navigator.clipboard.writeText(share.value!.whatsapp_text); toast.show('Message copied.') }
-  catch { toast.show('Copying is blocked here. Select the text instead.', 'error') }
 }
 async function artwork(action: 'approve' | 'manager_holds' | 'request_changes') {
   if (await run(() => api(`quote-requests/${id}/artwork/`, { method: 'POST', body: { action, note: artworkNote.value } }), 'Artwork decision saved.')) reload()
@@ -164,16 +159,21 @@ async function artwork(action: 'approve' | 'manager_holds' | 'request_changes') 
             <section v-if="shareable" class="app-surface role-info-card p-5">
               <h2 class="font-bold text-ink">Share this quote</h2>
               <button type="button" class="btn btn-secondary mt-3" :disabled="busy" @click="createShare">{{ share ? 'Create a new link' : 'Create share link' }}</button>
-              <template v-if="share">
-                <p class="mt-3 break-all text-sm"><a :href="share.share_url" target="_blank" rel="noopener" class="text-action underline">{{ share.share_url }}</a></p>
-                <textarea class="field mt-2 text-xs" rows="6" readonly aria-label="WhatsApp message" :value="share.whatsapp_text" />
-                <button type="button" class="btn btn-quiet mt-2" @click="copyShare">Copy message</button>
-              </template>
+              <ShareLinkCard
+                v-if="share"
+                class="mt-3 border-0 bg-canvas p-0"
+                title="Send this quote on WhatsApp"
+                hint="The client sees the price and timeline only — no shop or cost details."
+                :text="share.whatsapp_text"
+                :url="share.share_url"
+              />
+              <p v-if="share" class="mt-2 break-all text-xs text-muted">{{ share.share_url }}</p>
             </section>
             <section class="app-surface role-info-card p-5">
               <h2 class="font-bold text-ink">Money</h2>
               <dl class="role-display mt-3 space-y-1 rounded-lg p-3 text-sm">
                 <div class="flex justify-between"><dt class="text-muted">Client total</dt><dd class="font-bold text-ink">{{ money(q.client_total) }}</dd></div>
+                <div v-if="response?.speed?.label" class="flex justify-between gap-3"><dt class="text-muted">Speed</dt><dd class="text-right text-ink">{{ response.speed.label }}<span v-if="response.speed.turnaround_hours" class="block text-xs text-muted">about {{ response.speed.turnaround_hours }} working hours</span></dd></div>
                 <template v-if="q.printer_payout">
                   <div class="flex justify-between"><dt class="text-muted">Printer gets</dt><dd>{{ money(q.printer_payout) }}</dd></div>
                   <div class="flex justify-between"><dt class="text-muted">Printy fee</dt><dd>{{ money(q.printy_fee) }}</dd></div>

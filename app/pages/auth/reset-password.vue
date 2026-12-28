@@ -12,7 +12,11 @@ async function reset() {
     <div v-if="done"><p class="text-sm text-ink" role="status">Your password has been changed.</p><NuxtLink to="/auth/sign-in" class="btn btn-primary mt-5 w-full">Sign in</NuxtLink></div>
     <p v-else-if="!route.query.key" class="text-sm text-muted">Open the link in your reset email. <NuxtLink to="/auth/forgot-password" class="text-action underline">Request a new one</NuxtLink>.</p>
     <form v-else class="space-y-4" @submit.prevent="reset">
-      <div><label class="label" for="pw">New password</label><input id="pw" v-model="password" type="password" minlength="8" autocomplete="new-password" class="field" required></div>
+      <div>
+        <label class="label" for="pw">New password</label>
+        <input id="pw" v-model="password" type="password" minlength="8" autocomplete="new-password" class="field" aria-describedby="pw-hint" required>
+        <p id="pw-hint" class="mt-1 text-xs text-muted">At least 8 characters. Don't use only numbers, a common password, or your email address or name.</p>
+      </div>
       <button class="btn btn-primary w-full" :disabled="busy">Change password</button>
     </form>
   </AuthCard>

@@ -12,6 +12,7 @@ const open = computed(() => ['sent', 'revised', 'modified'].includes(response.va
 const beforeAccept = computed(() => !['accepted', 'closed', 'rejected', 'declined', 'cancelled', 'expired'].includes(q.value?.status))
 // The backend keeps uploads open after acceptance while payment is still waiting on artwork.
 const artworkDue = computed(() => response.value?.status === 'accepted' && !q.value?.artwork?.approved && extra.value?.payment?.status !== 'paid')
+const artworkNeedsYou = computed(() => !q.value?.artwork?.approved && (beforeAccept.value || artworkDue.value))
 const { contacts } = useLive()
 onMounted(loadContacts)
 // The backend owns this state. The normalizer only supplies a safe fallback for
@@ -96,10 +97,11 @@ async function withManager() {
               <p class="mt-4 text-xs text-muted">Sent {{ dateTime(q.created_at) }}</p>
               <button v-if="beforeAccept && !q.managed_job" type="button" class="btn btn-quiet mt-3" :disabled="busy" @click="withdraw">Withdraw request</button>
             </section>
-            <section class="app-surface role-info-card p-5" :class="{ 'app-surface-success': q.artwork?.approved }">
-              <h2 class="font-bold text-ink">Artwork</h2>
-              <p class="mt-2 text-sm text-muted">{{ q.artwork?.approved ? 'Artwork approved.' : q.artwork?.review?.note || q.artwork?.reference || (q.artwork?.state === 'missing' ? 'No file received yet.' : words(q.artwork?.review?.state || q.artwork?.state)) }}</p>
-              <ul class="mt-2 space-y-2 text-sm"><li v-for="a in q.attachments" :key="a.id"><FilePreviewLink :file="a" quote-attachment /></li></ul>
+            <section class="app-surface role-info-card relative overflow-hidden p-5" :class="{ 'app-surface-success': q.artwork?.approved, 'artwork-card-needs-you': artworkNeedsYou }">
+              <span v-if="artworkNeedsYou" class="new-ribbon">Needs you</span>
+              <h2 class="font-bold" :class="artworkNeedsYou ? 'text-white pr-24' : 'text-ink'">Artwork</h2>
+              <p class="mt-2 text-sm" :class="artworkNeedsYou ? 'text-white/75' : 'text-muted'">{{ q.artwork?.approved ? 'Artwork approved.' : q.artwork?.review?.note || q.artwork?.reference || (q.artwork?.state === 'missing' ? 'No file received yet.' : words(q.artwork?.review?.state || q.artwork?.state)) }}</p>
+              <ul class="mt-2 space-y-2 text-sm"><li v-for="a in q.attachments" :key="a.id"><FilePreviewLink :file="a" quote-attachment label="Preview artwork" thumbnail /></li></ul>
               <div v-if="beforeAccept || artworkDue" class="mt-4 flex flex-wrap gap-2"><FileInput needs-you :busy="busy" @file="upload" /><button v-if="beforeAccept" type="button" class="btn btn-quiet" :disabled="busy" @click="withManager">My manager already has it</button></div>
             </section>
             <QuoteMessages v-if="response" class="order-last lg:order-none" :quote="q" role="buyer" @sent="reload" />
@@ -184,3 +186,45 @@ async function withManager() {
     </DataState>
   </AppShell>
 </template>
+
+<style scoped>
+.artwork-card-needs-you {
+  background: #0b0b0c;
+  border-color: #1f1f22;
+  color: #fff;
+  box-shadow: 0 10px 28px -14px rgb(0 0 0 / 0.55);
+}
+
+.artwork-card-needs-you :deep(.btn-needs-you) {
+  color: #fff;
+  border-color: #e85f00;
+  background: linear-gradient(180deg, #f26c0c 0%, #e05a00 100%);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.25), 0 2px 0 rgb(168 48 26 / 0.45);
+}
+
+.artwork-card-needs-you :deep(.btn-needs-you:hover) {
+  color: #fff;
+  border-color: #d65200;
+  background: linear-gradient(180deg, #e85f00 0%, #c94e00 100%);
+}
+
+.artwork-card-needs-you .btn-quiet {
+  color: #f5f5f5;
+  border-color: rgb(255 255 255 / 0.22);
+  background: rgb(255 255 255 / 0.08);
+}
+
+.artwork-card-needs-you .btn-quiet:hover:not(:disabled) {
+  color: #fff;
+  border-color: rgb(255 255 255 / 0.4);
+  background: rgb(255 255 255 / 0.14);
+}
+
+.artwork-card-needs-you :deep(.text-action) {
+  color: #ff9c5c;
+}
+
+.artwork-card-needs-you :deep(.text-action:hover) {
+  color: #ffb889;
+}
+</style>

@@ -20,6 +20,7 @@ const props = withDefaults(defineProps<{
   label?: string
   quoteAttachment?: boolean
   compact?: boolean
+  thumbnail?: boolean
 }>(), {
   file: null,
   url: '',
@@ -29,6 +30,7 @@ const props = withDefaults(defineProps<{
   label: '',
   quoteAttachment: false,
   compact: false,
+  thumbnail: false,
 })
 
 const open = ref(false)
@@ -43,6 +45,7 @@ function localized(value: string) {
   return value && !isPrivateMediaUrl(value) ? safeFileUrl(fileUrl(value)) : ''
 }
 const downloadUrl = computed(() => localized(details.value.downloadUrl) || localized(details.value.url))
+const thumbUrl = computed(() => props.thumbnail && details.value.kind === 'image' ? (localized(details.value.url) || localized(details.value.downloadUrl)) : '')
 const canPreview = computed(() => details.value.kind !== 'other'
   && Boolean(details.value.localFile || localized(details.value.url) || localized(details.value.downloadUrl)))
 
@@ -53,8 +56,9 @@ function downloadLocal() {
 
 <template>
   <span :class="['inline-flex flex-wrap items-center gap-x-2 gap-y-1', compact ? 'text-xs' : 'text-sm']">
-    <button v-if="canPreview" type="button" class="text-action underline" :aria-label="`Preview ${details.name}`" aria-haspopup="dialog" @click.stop="open = true">
-      {{ label || details.name }}
+    <button v-if="canPreview" type="button" class="inline-flex items-center gap-2 text-action underline" :aria-label="`Preview ${details.name}`" aria-haspopup="dialog" @click.stop="open = true">
+      <img v-if="thumbUrl" :src="thumbUrl" :alt="details.name" class="h-10 w-10 rounded-md border border-line bg-white object-cover">
+      <span>{{ label || details.name }}</span>
     </button>
     <button v-if="details.localFile" type="button" class="text-xs text-action underline" @click.stop="downloadLocal">Download</button>
     <a v-else-if="downloadUrl" :href="downloadUrl" :download="details.name" target="_blank" rel="noopener" class="text-xs text-action underline" @click.stop>Download</a>

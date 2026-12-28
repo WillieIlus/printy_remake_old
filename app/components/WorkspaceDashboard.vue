@@ -285,6 +285,23 @@ const adminAcceptanceSample = computed(() => {
     ? `${trial.responded_count ?? '—'} responded / ${trial.decided_count ?? '—'} decided`
     : `${trial.accepted_count ?? '—'} accepted / ${trial.resolved_count ?? '—'} resolved`
 })
+const completedCount = computed(() => {
+  if (!jobsResource.data.value) return null
+  return jobs.value.filter((row) => (
+    String(row?.status || '').toLowerCase() === 'completed'
+    || Boolean(row?.workflow?.completed || row?.workflow?.completed_at || row?.completed_at)
+  )).length
+})
+const needsYouCount = computed(() => {
+  const fromAttention = finiteNumber(attention.data.value?.jobs)
+  const fromJobs = jobsResource.data.value ? jobs.value.filter((row) => needsYou(row)).length : null
+  if (fromAttention === null) return fromJobs
+  if (fromJobs !== null && fromJobs > fromAttention) return fromJobs
+  return fromAttention
+})
+const buyerQuotesCount = computed(() => (
+  requestsResource.data.value ? asList(requestsResource.data.value).length : null
+))
 const summaryCards = computed(() => {
   if (props.role === 'admin') return [
     { key: 'attention', label: 'Disputed Jobs', subtitle: 'Open disputes', value: finiteNumber(report.data.value?.jobs?.disputed), to: '/admin/exceptions', icon: CircleAlert, tone: 'red' },
@@ -295,17 +312,18 @@ const summaryCards = computed(() => {
     { key: 'messages', label: 'Unread Notifications', subtitle: 'Admin updates', value: unreadNotificationCount(counts.data.value), to: '/admin/notifications', icon: MessageCircle, tone: 'purple' },
   ]
   if (props.role === 'buyer') return [
-    { key: 'needs', label: 'Needs You', subtitle: 'Orders needing action', value: finiteNumber(attention.data.value?.jobs), to: '/buyer/jobs', icon: ClipboardList, tone: 'orange' },
-    { key: 'active', label: 'Open Jobs', subtitle: 'Your printing orders', value: finiteNumber(home.data.value?.stats?.open_jobs), to: '/buyer/jobs', icon: Package, tone: 'charcoal' },
-    { key: 'completed', label: 'Completed', subtitle: 'This week', value: completedThisWeek(jobsResource.data.value ? jobs.value : null, dashboardNow.value), to: '/buyer/jobs', icon: CheckCircle2, tone: 'green' },
+    { key: 'needs', label: 'Needs You', subtitle: 'Orders needing action', value: needsYouCount.value, to: '/buyer/jobs', icon: ClipboardList, tone: 'orange' },
+    { key: 'active', label: 'Open Jobs', subtitle: 'Your printing orders', value: finiteNumber(home.data.value?.stats?.open_jobs) ?? activeJobCount(jobsResource.data.value ? jobs.value : null), to: '/buyer/jobs', icon: Package, tone: 'charcoal' },
+    { key: 'quotes', label: 'Quotes Sent', subtitle: 'Quote requests', value: buyerQuotesCount.value, to: '/buyer/quotes', icon: ClipboardList, tone: 'blue' },
+    { key: 'completed', label: 'Completed', subtitle: 'Total completed', value: completedCount.value, to: '/buyer/jobs', icon: CheckCircle2, tone: 'green' },
     { key: 'overdue', label: 'Overdue', subtitle: 'Needs attention', value: jobsResource.data.value ? jobs.value.filter((row) => isOverdue(row)).length : null, to: '/buyer/jobs', icon: CircleAlert, tone: 'red' },
     { key: 'messages', label: 'Unread Notifications', subtitle: 'Unread', value: unreadNotificationCount(counts.data.value), to: '/buyer/notifications', icon: MessageCircle, tone: 'purple' },
   ]
   return [
-    { key: 'needs', label: 'Needs You', subtitle: 'Assignments needing action', value: finiteNumber(attention.data.value?.jobs), to: '/printer/jobs', icon: ClipboardList, tone: 'orange' },
+    { key: 'needs', label: 'Needs You', subtitle: 'Assignments needing action', value: needsYouCount.value, to: '/printer/jobs', icon: ClipboardList, tone: 'orange' },
     { key: 'incoming', label: 'Incoming', subtitle: 'New assignments', value: finiteNumber(home.data.value?.stats?.incoming_assignments), to: '/printer/jobs', icon: Package, tone: 'charcoal' },
-    { key: 'active', label: 'In Production', subtitle: 'Jobs active', value: finiteNumber(home.data.value?.stats?.in_production), to: '/printer/jobs', icon: Settings2, tone: 'blue' },
-    { key: 'completed', label: 'Completed', subtitle: 'This week', value: completedThisWeek(jobsResource.data.value ? jobs.value : null, dashboardNow.value), to: '/printer/jobs', icon: CheckCircle2, tone: 'green' },
+    { key: 'active', label: 'In Production', subtitle: 'Jobs active', value: finiteNumber(home.data.value?.stats?.in_production) ?? activeJobCount(jobsResource.data.value ? jobs.value : null), to: '/printer/jobs', icon: Settings2, tone: 'blue' },
+    { key: 'completed', label: 'Completed', subtitle: 'Total completed', value: completedCount.value, to: '/printer/jobs', icon: CheckCircle2, tone: 'green' },
     { key: 'messages', label: 'Unread Notifications', subtitle: 'Unread', value: unreadNotificationCount(counts.data.value), to: '/printer/notifications', icon: MessageCircle, tone: 'purple' },
   ]
 })

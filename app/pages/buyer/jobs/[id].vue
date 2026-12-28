@@ -32,6 +32,17 @@ const canPay = computed(() => buyerPaymentRequired(job.value, row.data.value)
 const paymentConfirmed = computed(() => Boolean(job.value?.payment_confirmed || row.data.value?.payment_confirmed
   || paymentOutcome(latestPayment.value).key === 'paid'))
 const paymentAmount = computed(() => row.data.value?.pricing?.client_total || job.value?.pricing?.client_total)
+const qc = computed<any>(() => card.data.value?.qc || null)
+const completed = computed(() => ['completed', 'closed'].includes(String(job.value?.status || '').trim().toLowerCase()))
+const qcDetail = computed(() => {
+  const value = qc.value
+  if (!value) return ''
+  if (value.state === 'passed') return value.passed_at ? `Your print manager approved the finished work on ${dateTime(value.passed_at)}.` : 'Your print manager approved the finished work.'
+  if (value.state === 'waiting_for_manager') return 'Your print manager checks the finished work before it is sent to you.'
+  if (value.state === 'waiting_for_printer') return 'Production is still in progress.'
+  if (value.state === 'not_started') return 'The quality check starts after printing.'
+  return ''
+})
 // Internal notes add nothing for a client, and "Delivered" is recorded when the parcel leaves, not when it arrives.
 const INTERNAL = ['Action recorded', 'Production update', 'Stage started', 'Handed off', 'Stage correction recorded']
 const history = computed<any[]>(() => (card.data.value?.thread || []).filter((e: any) => e.type !== 'message' && !INTERNAL.includes(e.title) && (e.title !== 'Issue raised' || e.actor?.role === 'buyer')).map((e: any) => (e.title === 'Delivered' ? { ...e, title: 'Sent to you' } : e)).reverse())
@@ -109,6 +120,12 @@ async function confirm() {
                 <ArtworkUpload v-else-if="needsArtwork" class="mt-3" :job-id="id" :busy="busy" @uploaded="reload" />
               </template>
             </section>
+            <section v-if="qc?.required" class="app-surface role-info-card p-5" data-testid="buyer-qc-status">
+              <h2 class="font-bold text-ink">Quality check</h2>
+              <p class="mt-1 text-sm font-semibold text-ink">{{ qc.label }}</p>
+              <p v-if="qcDetail" class="mt-1 text-sm text-muted">{{ qcDetail }}</p>
+              <p v-if="qc.state === 'waiting_for_manager'" class="mt-2 text-xs text-muted">Nothing is sent to you before your print manager approves the print.</p>
+            </section>
             <JobMessages :job-id="id" role="buyer" :names="{ client: row.data.value?.manager_name }" />
           </div>
           <aside class="space-y-5">
@@ -129,6 +146,7 @@ async function confirm() {
               <dl class="role-display mt-3 space-y-2 rounded-lg p-3 text-sm">
                 <div class="flex justify-between gap-3"><dt class="text-muted">{{ row.data.value.payment_confirmed ? 'Total paid' : 'Order total' }}</dt><dd class="font-bold tabular-nums text-ink">{{ money(row.data.value.pricing?.client_total) }}</dd></div>
                 <div class="flex justify-between gap-3"><dt class="text-muted">Print manager</dt><dd class="text-right text-ink">{{ contacts[`job:${id}:client`]?.name || row.data.value.manager_name }}<span v-if="row.data.value.manager_verification_detail" class="block text-xs text-muted">{{ row.data.value.manager_verification_detail }}</span></dd></div>
+                <div v-if="job.speed?.label" class="flex justify-between gap-3" data-testid="job-speed"><dt class="text-muted">Speed</dt><dd class="text-right text-ink">{{ job.speed.label }}<span v-if="job.speed.turnaround_hours" class="block text-xs text-muted">about {{ job.speed.turnaround_hours }} working hours</span></dd></div>
               </dl>
               <p v-if="row.data.value.payment_state" class="mt-2 text-xs text-muted">Payment: {{ paymentStateLabel(row.data.value) }}</p>
               <NuxtLink v-if="row.data.value.quote_request_id" :to="`/buyer/quotes/${row.data.value.quote_request_id}`" class="btn btn-secondary mt-4 w-full">See the quote</NuxtLink>
@@ -143,6 +161,7 @@ async function confirm() {
               <ol class="role-display mt-3 space-y-2 rounded-lg p-3 text-sm"><li v-for="e in history" :key="e.id"><b class="text-ink">{{ e.title }}</b><span class="block text-xs text-muted">{{ who(e.actor?.role) }} · {{ dateTime(e.at) }}</span></li></ol>
             </section>
             <DisputeForm :job-id="id" :disputed="job.dispute_open" @opened="reload" />
+            <ReferralShare v-if="completed" data-testid="completion-share" />
           </aside>
         </div>
       </template>

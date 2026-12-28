@@ -421,16 +421,42 @@ function onFile(event: Event) {
   input.value = ''
 }
 
+const guestPanelOpen = ref(false)
+const referralCode = computed(() => auth.user.value?.referral_code || '')
+const shareUrl = computed(() => {
+  const origin = import.meta.client ? window.location.origin : ''
+  return `${origin}/quote${referralCode.value ? `?ref=${referralCode.value}` : ''}`
+})
+const shareText = computed(() => `I asked Printy for a print quote: ${product.value?.label || 'a print job'}, ${inputs.quantity} pieces. A manager is pricing it. Get your own instant price here:`)
+const shareHint = computed(() => referralCode.value
+  ? 'Friends who join or request a quote through your link are linked to your account. No reward is promised.'
+  : 'Share the price calculator with a colleague.')
+async function prepareGuestDraft() {
+  persistLocal()
+  await syncServerDraft(currentDraft(), true)
+}
+function onGuestSent(result: any) {
+  completed.value = true
+  sent.value = { ...result, guest: true }
+  clearTimeout(saveTimer)
+  removeQuoteDraft(sessionStorage)
+  removeQuoteDraft(localStorage)
+}
+
 async function submit() {
   if (completed.value || busy.value) return
   if (!(Number(inputs.quantity) > 0)) return toast.show('Enter a quantity.', 'error')
   // Do not let a debounced draft save race the intake submission.
   clearTimeout(saveTimer)
   if (!auth.user.value) {
-    // Save locally first, then make a best-effort server copy before leaving.
+    // A guest sends from this page by phone. The draft is saved first so the request has something to send.
     persistLocal()
-    await syncServerDraft(currentDraft())
-    return navigateTo({ path: '/auth/sign-in', query: { next: route.fullPath } })
+    const saved = await syncServerDraft(currentDraft(), true).catch(() => null)
+    if (!saved) return toast.show('We could not save your quote. Check your connection and try again.', 'error')
+    guestPanelOpen.value = true
+    await nextTick()
+    document.getElementById('guest-request-title')?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    return
   }
   const result = await run(async () => {
     await syncServerDraft(currentDraft(), true)
@@ -459,7 +485,7 @@ async function submit() {
       <div>
         <p class="eyebrow">Instant price</p>
         <h1>Plan your print job</h1>
-        <p class="calc-sub">Tell us what you need and see a live price in seconds. No signup to start — your manager confirms the final quote.</p>
+        <p class="calc-sub">Tell us what you need and see a live price in seconds. Your manager confirms the final quote.</p>
       </div>
       <span class="head-chip">Server-priced preview</span>
     </section>
@@ -470,12 +496,14 @@ async function submit() {
     <section v-if="sent" class="console-card is-completed" style="padding: 32px; text-align: center">
       <h2>Request sent</h2>
       <p class="calc-sub" style="margin-inline: auto">
-        <template v-if="sent.manager_ownership?.state === 'unmatched'">No manager is available yet. Your request is saved; you do not need to resubmit.</template>
+        <template v-if="sent.guest">Your reference is <strong>{{ sent.intake_reference }}</strong>. We texted it to your phone, and your manager replies there with the quotation.</template>
+        <template v-else-if="sent.manager_ownership?.state === 'unmatched'">No manager is available yet. Your request is saved; you do not need to resubmit.</template>
         <template v-else-if="sent.manager_name">{{ sent.manager_name }} will prepare your quote.</template>
         <template v-else>Your request was received. A manager will be matched when one is available.</template>
         <span v-if="sent.expected_response_by"> Expect a reply by {{ dateTime(sent.expected_response_by) }}.</span>
       </p>
-      <NuxtLink :to="sent.intake_id ? `/buyer/quotes/${sent.intake_id}` : '/buyer/quotes'" class="btn primary cta" style="width: auto; margin-top: 18px">View my quote <ArrowRight :size="15" /></NuxtLink>
+      <NuxtLink v-if="!sent.guest" :to="sent.intake_id ? `/buyer/quotes/${sent.intake_id}` : '/buyer/quotes'" class="btn primary cta" style="width: auto; margin-top: 18px">View my quote <ArrowRight :size="15" /></NuxtLink>
+      <ShareLinkCard class="mx-auto mt-6 max-w-md text-left" title="Send this to a colleague" :hint="shareHint" :text="shareText" :url="shareUrl" />
     </section>
 
     <DataState v-else :loading="config.loading.value" :error="config.error.value" :empty="!products.length" empty-text="No printing services are available right now." @retry="config.reload">
@@ -587,8 +615,9 @@ async function submit() {
               <p class="micro">Price and date are locked once you accept and pay. Estimates can move if you change the artwork or job.</p>
             </section>
 
-            <button class="btn primary cta" :disabled="busy || !productKey">{{ busy ? 'Sending…' : auth.user.value ? 'Continue with this price' : 'Sign in to continue' }} <ArrowRight :size="15" /></button>
+            <button class="btn primary cta" :disabled="busy || !productKey">{{ busy ? 'Sending…' : auth.user.value ? 'Continue with this price' : 'Request this quote' }} <ArrowRight :size="15" /></button>
             <p class="micro center">You only pay after you accept the quote</p>
+            <GuestQuoteByPhone v-if="guestPanelOpen && !auth.user.value" :session-key="sessionKey" :prepare="prepareGuestDraft" @sent="onGuestSent" />
           </aside>
         </div>
 

@@ -22,7 +22,23 @@ const shopId = ref<number | null>(null)
 const note = ref('')
 const reload = () => Promise.all([card.reload(), list.reload(), files.reload()])
 // Approving or sending back the finished work is one decision, so it has its own form.
-const checking = computed(() => next.value?.code === 'pass_qc' && next.value.actor === 'manager' && job.value?.problem?.kind !== 'production')
+// The server card carries the quality gate (qc.state/waiting_on/blockers); the
+// next_action fallback keeps older printy_api builds working.
+const checking = computed(() => {
+  const qc = job.value?.qc
+  if (qc) return qc.state === 'waiting_for_manager' && job.value?.problem?.kind !== 'production'
+  return next.value?.code === 'pass_qc' && next.value.actor === 'manager' && job.value?.problem?.kind !== 'production'
+})
+const qcDetail = computed(() => {
+  const qc = job.value?.qc
+  if (!qc) return ''
+  if (qc.state === 'passed') return qc.passed_at ? `Approved ${dateTime(qc.passed_at)}. The job can now be sent to the client.` : 'Approved. The job can now be sent to the client.'
+  if (qc.state === 'waiting_for_manager') return 'The printer has finished. Check the quantity and the print against the artwork and the order. Nothing can be sent before you approve it.'
+  if (qc.state === 'waiting_for_printer') return 'The printer is still working. You will be asked to check the quality when the work is finished.'
+  if (qc.state === 'not_started') return 'The quality check starts after payment and printing.'
+  if (qc.state === 'not_required') return 'This job has no print manager, so the printer checks its own quality.'
+  return ''
+})
 const needsShop = computed(() => ['dispatch_job', 'reassign_job'].includes(next.value?.code))
 // Preselect the shop the job was priced on, when the server names one.
 watch([shops.data, row], ([list, job]) => { if (list && job) shopId.value ??= job.assigned_shop_id ?? list[0]?.id ?? null })
@@ -83,6 +99,17 @@ useJobNews(id, reload)
             :connection="connection"
             :refresh="reload"
           />
+        </section>
+        <section v-if="job.qc" class="app-surface role-info-card mt-5 p-5" data-testid="qc-status">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h2 class="font-bold text-ink">Quality check</h2>
+            <span class="mini-label rounded-full border border-line px-2 py-1" :class="{ 'text-danger': job.qc.blockers?.length }">{{ job.qc.label }}</span>
+          </div>
+          <p v-if="qcDetail" class="mt-2 text-sm text-muted">{{ qcDetail }}</p>
+          <ul v-if="job.qc.blockers?.length" class="mt-2 space-y-1 text-sm text-danger" role="alert">
+            <li v-for="blocker in job.qc.blockers" :key="blocker.code">{{ blocker.label }}</li>
+          </ul>
+          <p v-if="job.speed?.label" class="mt-2 text-xs text-muted">Client speed: {{ job.speed.label }}<span v-if="job.speed.turnaround_hours"> · about {{ job.speed.turnaround_hours }} working hours</span></p>
         </section>
         <div class="mt-5 grid items-start gap-5 lg:grid-cols-[minmax(0,1.4fr)_minmax(280px,1fr)]">
           <div class="space-y-5">

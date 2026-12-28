@@ -6,7 +6,9 @@ import { newestQuoteDraft, readQuoteDraft } from '~/utils/quoteDraft'
 const route = useRoute()
 const cookies = useCookieAccess()
 const auth = useAuth()
-const email = ref(String(route.query.email || ''))
+const email = ref('')
+// Static builds render before the router holds the query, so the prefill follows the route.
+watch(() => route.query.email, (value) => { if (value && !email.value) email.value = String(value) }, { immediate: true })
 const password = ref('')
 const error = ref('')
 const notice = ref('')

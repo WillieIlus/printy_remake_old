@@ -89,6 +89,9 @@ const spec = computed(() => Object.entries(a.value?.canonical?.spec_summary || {
               <JobProblem v-if="!checking" class="mt-3" :job-id="id" role="printer" :problem="card.data.value?.problem" />
               <p v-if="disputed" class="mt-3 text-sm text-ink" role="status">A dispute is open on this job. Stop here until Printy has looked at it. Payouts are on hold.</p>
               <p v-else-if="checking" class="mt-3 text-sm text-ink" role="status">Finished. Your print manager checks the work now, and you get a message when it can be sent.</p>
+              <p v-else-if="card.data.value?.qc?.required" class="mt-3 text-sm text-ink" role="status" data-testid="printer-qc-status">
+                Quality check: {{ card.data.value.qc.label }}<span v-if="card.data.value.qc.state === 'passed'"> — approved by your print manager. Pack it, it is ready to go out.</span>
+              </p>
               <div v-if="!disputed" class="mt-3 flex flex-wrap gap-2 empty:hidden">
                 <template v-if="allowed.includes('accept')">
                   <button type="button" class="btn btn-primary" :disabled="busy" @click="act('accept', 'Job accepted.')">Accept job</button>

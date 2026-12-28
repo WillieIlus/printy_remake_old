@@ -95,8 +95,9 @@ async function artwork(action: 'approve' | 'manager_holds' | 'request_changes') 
                 <div v-if="asked.notes" class="sm:col-span-2"><dt class="text-muted">Notes</dt><dd class="whitespace-pre-line text-ink">{{ asked.notes }}</dd></div>
               </dl>
             </section>
-            <section v-if="canPrice" class="app-surface role-info-card p-5">
-              <div class="flex flex-wrap items-center justify-between gap-3"><h2 class="font-bold text-ink">Price this request</h2><button type="button" class="btn btn-secondary" :disabled="busy" @click="findPrices">{{ options ? 'Refresh prices' : 'Find production prices' }}</button></div>
+            <section v-if="canPrice" class="app-surface role-action-card price-card-needs-you relative overflow-hidden p-5">
+              <span class="new-ribbon">Needs you</span>
+              <div class="flex flex-wrap items-center justify-between gap-3 pr-24"><h2 class="font-bold text-white">Price this request</h2><button type="button" class="btn btn-primary" :disabled="busy" @click="findPrices">{{ options ? 'Refresh prices' : 'Find production prices' }}</button></div>
               <div v-if="asked.quantity" class="mt-3 flex flex-wrap items-center gap-3">
                 <label class="label mb-0" for="qty">Quantity</label>
                 <input id="qty" v-model.number="quantity" type="number" min="1" class="field w-32!" @input="quantityEdited = true">
@@ -143,11 +144,11 @@ async function artwork(action: 'approve' | 'manager_holds' | 'request_changes') 
             <section class="app-surface role-info-card p-5">
               <h2 class="font-bold text-ink">Artwork</h2>
               <p class="mt-2 text-sm text-muted">{{ q.artwork?.approved ? 'Approved.' : q.artwork?.reference || words(q.artwork?.review?.state || q.artwork?.state) }}</p>
-              <ul class="mt-2 space-y-2 text-sm"><li v-for="a in q.attachments" :key="a.id"><FilePreviewLink :file="a" quote-attachment /></li></ul>
+              <ul class="mt-2 space-y-2 text-sm"><li v-for="a in q.attachments" :key="a.id"><FilePreviewLink :file="a" quote-attachment label="Preview artwork" thumbnail /></li></ul>
               <div v-if="!q.artwork?.approved && (!q.managed_job || q.attachments?.length)" class="mt-3 space-y-2">
                 <input v-model="artworkNote" class="field" aria-label="Artwork note" placeholder="Note (needed when asking for changes)">
                 <div class="flex flex-wrap gap-2">
-                  <button type="button" class="btn btn-secondary" :disabled="busy || !q.attachments?.length" @click="artwork('approve')">Approve file</button>
+                  <button type="button" class="btn btn-primary" :disabled="busy || !q.attachments?.length" @click="artwork('approve')">Approve file</button>
                   <button type="button" class="btn btn-quiet" :disabled="busy || !q.attachments?.length" @click="artwork('request_changes')">Request changes</button>
                   <button type="button" class="btn btn-quiet" :disabled="busy" @click="artwork('manager_holds')">I already hold the file</button>
                 </div>

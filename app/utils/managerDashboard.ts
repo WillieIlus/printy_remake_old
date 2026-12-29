@@ -85,12 +85,15 @@ function terminalJob(job: any): boolean {
 export function isOverdue(...jobs: any[]): boolean {
   for (const job of jobs) {
     if (terminalJob(job)) return false
-    const level = job?.ticket?.overdue_level
-      || (job?.next_step?.overdue_level && job.next_step.overdue_level !== 'none' ? job.next_step.overdue_level : '')
-      || (job?.workflow?.overdue_level && job.workflow.overdue_level !== 'none' ? job.workflow.overdue_level : '')
+    const ticketLevel = String(job?.ticket?.overdue_level || '').toLowerCase()
     // The ticket applies the API's waiting-on-buyer pause rule. Do not override
     // it with a legacy late flag from another projection.
-    if (level) return level === 'overdue'
+    if (ticketLevel) return ticketLevel === 'overdue'
+    const stepLevel = String(job?.next_step?.overdue_level || job?.workflow?.overdue_level || '').toLowerCase()
+    // Older rows may only carry the action-resolver vocabulary, where a passed
+    // deadline is "late" rather than the ticket's "overdue".
+    if (stepLevel === 'overdue' || stepLevel === 'late') return true
+    if (['warn', 'waiting_on_buyer', 'on_track', 'done', 'cancelled'].includes(stepLevel)) return false
     const hasLateMinutes = [
       finiteNumber(job?.lateness_minutes),
       finiteNumber(job?.timing?.lateness_minutes),
@@ -154,6 +157,135 @@ export function completedThisWeek(rows: any[] | null | undefined, now = new Date
     const timestamp = value ? Date.parse(value) : NaN
     return Number.isFinite(timestamp) && timestamp >= start && timestamp <= end
   }).length
+}
+
+function normKey(value: unknown): string {
+  return String(value || '').trim().toLowerCase()
+}
+
+function rowIdentity(row: any, index: number): string {
+  const key = row?.id ?? row?.public_id ?? row?.reference ?? row?.code ?? row?.job_reference
+  return key === undefined || key === null || key === '' ? `row-${index}` : String(key)
+}
+
+/** De-duplicate role-scoped job rows so one job can never be counted twice. */
+export function uniqueJobRows(rows: any[] | null | undefined): any[] {
+  if (!Array.isArray(rows)) return []
+  const seen = new Set<string>()
+  return rows.filter((row, index) => {
+    const key = rowIdentity(row, index)
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
+
+/**
+ * A completed job is a job whose backend status is completed. Workflow
+ * timestamps are only a fallback for legacy rows with no status at all, so a
+ * delivered (but not yet completed) job is never promoted by a stage event.
+ */
+export function isCompletedJob(row: any): boolean {
+  const status = normKey(row?.status)
+  if (status) return status === 'completed'
+  return Boolean(
+    normKey(row?.section) === 'completed'
+    || normKey(row?.ticket?.overdue_level) === 'done'
+    || row?.workflow?.completed === true
+    || row?.workflow?.completed_at
+    || row?.completed_at,
+  )
+}
+
+export function completedJobCount(rows: any[] | null | undefined): number | null {
+  if (!Array.isArray(rows)) return null
+  return uniqueJobRows(rows).filter((row) => isCompletedJob(row)).length
+}
+
+const PRE_PRODUCTION_JOB_STATUSES = new Set(['draft', 'quoted', 'awaiting_payment'])
+const PRODUCTION_JOB_STATUSES = new Set(['assigned', 'in_production', 'finishing'])
+const PRODUCTION_ASSIGNMENT_STATUSES = new Set(['accepted', 'in_production', 'finishing', 'ready'])
+
+/**
+ * In Progress is the backend's own `in_progress` job section: assigned or in
+ * production/finishing. Paid-but-not-started, finished ready/delivered,
+ * disputed, cancelled, completed and merely-quoted jobs are not in progress.
+ */
+export function isInProgressJob(row: any): boolean {
+  if (!row || isCompletedJob(row)) return false
+  const status = normKey(row?.status)
+  if (PRE_PRODUCTION_JOB_STATUSES.has(status) || status === 'cancelled' || status === 'disputed') return false
+  const section = normKey(row?.section)
+  if (section) return section === 'in_progress'
+  if (PRODUCTION_JOB_STATUSES.has(status)) return true
+  return PRODUCTION_ASSIGNMENT_STATUSES.has(normKey(row?.assignment_status))
+}
+
+export function inProgressJobCount(rows: any[] | null | undefined): number | null {
+  if (!Array.isArray(rows)) return null
+  return uniqueJobRows(rows).filter((row) => isInProgressJob(row)).length
+}
+
+export function overdueJobCount(rows: any[] | null | undefined): number | null {
+  if (!Array.isArray(rows)) return null
+  return uniqueJobRows(rows).filter((row) => isOverdue(row)).length
+}
+
+/** Needs You comes from the backend attention aggregate, never a frontend max(). */
+export function attentionJobCount(payload: any): number | null {
+  return finiteNumber(payload?.jobs)
+}
+
+/**
+ * Quotes Received counts unique backend quote requests in the manager's
+ * scoped partner quote list. Responses/quotations sent by the manager are
+ * not additional received requests, and a repeated row is one request.
+ */
+export function quoteRequestCount(rows: any[] | null | undefined): number | null {
+  if (!Array.isArray(rows)) return null
+  const keys = new Set<string>()
+  rows.forEach((row, index) => {
+    const key = row?.id ?? row?.quote_request_id ?? row?.reference ?? row?.code ?? row?.quote_request_reference
+    keys.add(key === undefined || key === null || key === '' ? `row-${index}` : String(key))
+  })
+  return keys.size
+}
+
+export interface ManagerSummaryCounts {
+  needsYou: number | null
+  inProgress: number | null
+  quotesReceived: number | null
+  completed: number | null
+  overdue: number | null
+  unreadNotifications: number | null
+}
+
+/**
+ * Reconcile the six manager summary cards to their authoritative sources:
+ * `me/attention/` for job attention, the partner job rows' backend section /
+ * status / ticket projections for progress, completion and overdue, the
+ * partner quote rows for received requests, and `dashboard/counts/` for the
+ * signed-in manager's unread notifications. Unloaded sources stay null.
+ */
+export function managerSummaryCounts(input: {
+  attention?: any
+  counts?: any
+  jobs?: any[] | null
+  quotes?: any[] | null
+  jobsLoaded?: boolean
+  quotesLoaded?: boolean
+}): ManagerSummaryCounts {
+  const jobsLoaded = input.jobsLoaded ?? Array.isArray(input.jobs)
+  const quotesLoaded = input.quotesLoaded ?? Array.isArray(input.quotes)
+  const jobRows = jobsLoaded ? (input.jobs || []) : null
+  return {
+    needsYou: attentionJobCount(input.attention),
+    inProgress: inProgressJobCount(jobRows),
+    quotesReceived: quotesLoaded ? quoteRequestCount(input.quotes || []) : null,
+    completed: completedJobCount(jobRows),
+    overdue: overdueJobCount(jobRows),
+    unreadNotifications: unreadNotificationCount(input.counts),
+  }
 }
 
 export function quantityFor(row: any, quote: any, detail: any): number | null {
@@ -400,4 +532,34 @@ export function jobStatus(row: any): { label: string; tone: string } {
   const text = String(label).replace(/[_-]+/g, ' ')
   const normalized = text.charAt(0).toUpperCase() + text.slice(1)
   return { label: normalized, tone: /completed|closed/.test(text.toLowerCase()) ? 'completed' : 'waiting' }
+}
+
+/** View model for one My Jobs list row/detail summary, from backend projections only. */
+export function managerJobListItem(row: any): any {
+  const status = jobStatus(row)
+  const action = nextAction(null, row)
+  const currentStage = stagesFor(row).find((stage) => ['current', 'overdue'].includes(stageState(stage?.state || stage?.status)))
+  const stageLabel = row?.next_step?.canonical_stage_label
+    || currentStage?.label
+    || row?.section_label
+    || row?.status_label
+    || status.label
+  return {
+    row,
+    id: row?.id,
+    code: jobCode(row, null, null),
+    description: productFor(row, null, null),
+    client: String(row?.client_name || ''),
+    stageLabel: String(stageLabel || '—').replace(/[_-]+/g, ' '),
+    status,
+    progress: progressPercent(row),
+    needs: needsYou(row),
+    overdue: isOverdue(row),
+    remaining: remainingLabel(row),
+    at: row?.updated_at || row?.created_at || null,
+    nextAction: action,
+    owner: ownerLabel(null, row),
+    due: dueAt(row),
+    section: normKey(row?.section),
+  }
 }

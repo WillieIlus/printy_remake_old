@@ -21,12 +21,12 @@ async function send(body: string, done: () => void, fail: () => void) {
 }
 </script>
 <template>
-  <section class="chat-shell chat-shell-job">
+  <section class="chat-shell chat-shell-job neu-surface neu-surface--shell">
     <h2 class="sr-only">Messages</h2>
     <DataState :loading="bundle.loading.value" :error="bundle.error.value" @retry="bundle.reload">
       <div v-if="chats.length > 1" class="chat-top">
         <div class="chat-tabs" role="group" aria-label="Who to message">
-          <button v-for="c in chats" :key="c.key" type="button" :aria-pressed="c.key === chat?.key" @click="audience = c.audience">{{ contacts[c.key]?.name || c.name }}<span v-if="c.unread" class="chat-badge">{{ c.unread > 99 ? '99+' : c.unread }}</span></button>
+          <button v-for="c in chats" :key="c.key" type="button" :aria-pressed="c.key === chat?.key" @click="audience = c.audience">{{ contacts[c.key]?.name || c.name }}<NeumorphicBadge v-if="c.unread" class="chat-badge">{{ c.unread > 99 ? '99+' : c.unread }}</NeumorphicBadge></button>
         </div>
       </div>
       <ChatThread v-if="chat" :chat="chat" :busy="busy" @send="send" />

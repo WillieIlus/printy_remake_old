@@ -102,6 +102,11 @@
   transition: transform 180ms ease, box-shadow 180ms ease, border-color 180ms ease;
 }
 .manager-summary-card:nth-child(4), .manager-summary-card:nth-child(5) { grid-column: span 3; }
+/* Manager summary: exactly two rows of three equal cards on desktop. */
+.manager-summary--3x2 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.manager-summary--3x2 .manager-summary-card,
+.manager-summary--3x2 .manager-summary-card:nth-child(4),
+.manager-summary--3x2 .manager-summary-card:nth-child(5) { grid-column: auto; }
 .manager-summary-card:hover { transform: translateY(-2px); border-color: #D9CBBB; box-shadow: inset 0 1px 0 #fff, 0 18px 30px -20px rgb(23 25 29 / .35); }
 .manager-summary-card:active { transform: translateY(1px); }
 .manager-summary-icon { display: grid; place-items: center; flex: none; width: 54px; height: 54px; border-radius: 16px; background: var(--manager-orange); color: #fff; box-shadow: inset 0 1px 0 rgb(255 255 255 / .25), 0 7px 14px -9px rgb(240 120 34 / .8); }
@@ -127,17 +132,17 @@
 .manager-reference .manager-summary-card:not(.tone-charcoal),
 .manager-reference .manager-panel {
   border-color: rgb(255 255 255 / .75);
-  background: linear-gradient(145deg, #FCFAF6 0%, #F4F0E8 100%);
-  box-shadow: -6px -6px 14px rgb(255 255 255 / .88), 7px 9px 18px rgb(186 176 160 / .36), inset 1px 1px 0 #fff;
+  background: linear-gradient(145deg, var(--neu-raised) 0%, var(--neu-raised-2) 100%);
+  box-shadow: var(--neu-shadow-raised);
 }
 .manager-reference .manager-jobs-panel {
-  background: #EFEBE3;
-  box-shadow: inset 3px 3px 8px rgb(186 176 160 / .24), inset -2px -2px 6px rgb(255 255 255 / .7);
+  background: var(--neu-inset);
+  box-shadow: var(--neu-shadow-inset);
 }
 .manager-reference .manager-search {
   border-color: transparent;
-  background: #F4F0E8;
-  box-shadow: inset 3px 3px 7px rgb(186 176 160 / .34), inset -3px -3px 7px rgb(255 255 255 / .9);
+  background: var(--neu-raised-2);
+  box-shadow: var(--neu-shadow-inset);
 }
 .manager-reference .manager-connection-pill,
 .manager-reference .manager-refresh-top {
@@ -294,6 +299,10 @@
   .manager-account, .manager-role-switch { display: none; }
   .manager-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .manager-summary-card, .manager-summary-card:nth-child(4), .manager-summary-card:nth-child(5) { grid-column: span 1; }
+  .manager-summary--3x2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .manager-summary--3x2 .manager-summary-card,
+  .manager-summary--3x2 .manager-summary-card:nth-child(4),
+  .manager-summary--3x2 .manager-summary-card:nth-child(5) { grid-column: auto; }
   .manager-main-grid { grid-template-columns: 1fr; }
   .manager-bottom-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .manager-connection-panel { grid-column: span 2; }
@@ -310,7 +319,11 @@
 @media (max-width: 480px) {
   .manager-reference .workspace-grid > div > main { padding-right: 14px; padding-left: 14px; }
   .manager-summary { grid-template-columns: 1fr; gap: 10px; }
+  .manager-summary--3x2 { grid-template-columns: 1fr; }
   .manager-summary-card, .manager-summary-card:nth-child(4), .manager-summary-card:nth-child(5) { grid-column: span 1; min-height: 98px; padding: 14px; }
+  .manager-summary--3x2 .manager-summary-card,
+  .manager-summary--3x2 .manager-summary-card:nth-child(4),
+  .manager-summary--3x2 .manager-summary-card:nth-child(5) { grid-column: auto; }
   .manager-summary-icon { width: 46px; height: 46px; border-radius: 14px; }
   .manager-summary-value { font-size: 27px; }
   .manager-topbar { margin-bottom: 14px; }

@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import {
-  activeJobCount, activityItems, completedThisWeek, formatClock, formatQuantity, isOverdue, jobCode,
-  managerStages, needsYou, nextAction, overdueSeconds, productionSteps, progressPercent,
-  productFor, quantityFor, remainingClock, remainingLabel, unreadNotificationCount, weekStartNairobi,
+  activeJobCount, activityItems, completedJobCount, completedThisWeek, formatClock, formatQuantity,
+  inProgressJobCount, isOverdue, jobCode, managerJobListItem, managerStages, managerSummaryCounts,
+  needsYou, nextAction, overdueJobCount, overdueSeconds, productionSteps, progressPercent,
+  productFor, quantityFor, quoteRequestCount, remainingClock, remainingLabel, unreadNotificationCount,
+  weekStartNairobi,
 } from '../app/utils/managerDashboard'
 
 const stages = [
@@ -148,6 +150,120 @@ describe('manager dashboard projections', () => {
     const thread = ['2026-12-28T10:00:00+03:00', '2026-12-28T07:00:00Z', '2026-12-28T08:00:00Z', '2026-12-28T09:00:00Z', '2026-12-28T11:00:00Z']
       .map((at, index) => ({ id: index + 1, at, title: `Event ${index + 1}` }))
     expect(activityItems({ thread }).map((item) => item.id)).toEqual([5, 4, 3, 2])
+  })
+
+  it('recognises the older resolver late level only when no ticket level exists', () => {
+    expect(isOverdue({ status: 'in_production', next_step: { overdue_level: 'late' } })).toBe(true)
+    expect(isOverdue({ status: 'in_production', next_step: { overdue_level: 'warn' } })).toBe(false)
+    expect(isOverdue({ status: 'in_production', ticket: { overdue_level: 'waiting_on_buyer' }, next_step: { overdue_level: 'late' } })).toBe(false)
+  })
+
+  it('reconciles all six summary cards to their authoritative records', () => {
+    const jobs = [
+      { id: 1, status: 'in_production', section: 'in_progress', attention: { needs_you: true }, ticket: { overdue_level: 'on_track' } },
+      { id: 2, status: 'finishing', section: 'in_progress', attention: { needs_you: false }, ticket: { overdue_level: 'overdue' } },
+      { id: 3, status: 'assigned', section: 'in_progress', attention: { needs_you: false }, ticket: { overdue_level: 'waiting_on_buyer' } },
+      { id: 4, status: 'payment_confirmed', section: 'paid', attention: { needs_you: true }, ticket: { overdue_level: 'on_track' } },
+      { id: 5, status: 'delivered', section: 'finished', attention: { needs_you: false }, workflow: { completed_at: '2026-12-28T09:00:00Z' }, ticket: { overdue_level: 'on_track' } },
+      { id: 6, status: 'completed', section: 'completed', attention: { needs_you: true }, ticket: { overdue_level: 'done' } },
+      { id: 7, status: 'cancelled', section: 'paid', attention: { needs_you: true }, ticket: { overdue_level: 'cancelled' } },
+      { id: 8, status: 'quoted', section: 'new', attention: { needs_you: true }, ticket: { overdue_level: 'on_track' } },
+      { id: 9, status: 'disputed', section: 'in_progress', attention: { needs_you: true }, ticket: { overdue_level: 'on_track' } },
+      // A repeated row for job 2 must never double-count any card.
+      { id: 2, status: 'finishing', section: 'in_progress', attention: { needs_you: false }, ticket: { overdue_level: 'overdue' } },
+    ]
+    const quotes = [
+      { id: 101, reference: 'QR-101' },
+      { id: 102, reference: 'QR-102' },
+      { id: 101, reference: 'QR-101' },
+      { id: 103, reference: 'QR-103' },
+    ]
+    const summary = managerSummaryCounts({
+      attention: { jobs: 4, quotes: 7 },
+      counts: { role: 'partner', counts: { unread_notifications: 3, unread_messages: 99, active_jobs: 8 } },
+      jobs,
+      jobsLoaded: true,
+      quotes,
+      quotesLoaded: true,
+    })
+    // Needs You is the backend attention aggregate for jobs (not quotes, and
+    // not a frontend max() — the rows alone would suggest five).
+    expect(summary.needsYou).toBe(4)
+    // Only backend in_progress jobs 1, 2 and 3: paid awaiting dispatch,
+    // finished delivered, completed, cancelled, merely-quoted and disputed
+    // rows are excluded, and the duplicate job 2 counts once.
+    expect(summary.inProgress).toBe(3)
+    expect(inProgressJobCount(jobs)).toBe(3)
+    // Received quotes are unique quote requests; the duplicate row is one.
+    expect(summary.quotesReceived).toBe(3)
+    expect(quoteRequestCount(quotes)).toBe(3)
+    // Completed is the completed job only: the delivered job's workflow
+    // timestamp does not make it a completed job.
+    expect(summary.completed).toBe(1)
+    expect(completedJobCount(jobs)).toBe(1)
+    // Overdue is the one outstanding ticket-overdue job: waiting-on-buyer is
+    // paused, and terminal done/cancelled rows are never overdue.
+    expect(summary.overdue).toBe(1)
+    expect(overdueJobCount(jobs)).toBe(1)
+    // Unread notifications are the counts endpoint's manager notifications,
+    // never unread chat messages.
+    expect(summary.unreadNotifications).toBe(3)
+  })
+
+  it('keeps every summary card empty (not zero) until its source has loaded', () => {
+    expect(managerSummaryCounts({ jobsLoaded: false, quotesLoaded: false })).toEqual({
+      needsYou: null,
+      inProgress: null,
+      quotesReceived: null,
+      completed: null,
+      overdue: null,
+      unreadNotifications: null,
+    })
+    expect(managerSummaryCounts({ attention: {}, counts: { counts: {} }, jobs: [], quotes: [] })).toEqual({
+      needsYou: null,
+      inProgress: 0,
+      quotesReceived: 0,
+      completed: 0,
+      overdue: 0,
+      unreadNotifications: null,
+    })
+  })
+
+  it('builds a My Jobs list item from the backend projections', () => {
+    const item = managerJobListItem({
+      id: 42,
+      reference: 'MJ-42',
+      product_label: 'business_cards',
+      client_name: 'Amina',
+      status: 'in_production',
+      section: 'in_progress',
+      updated_at: '2026-12-28T10:00:00Z',
+      attention: { needs_you: true },
+      ticket: {
+        overdue_level: 'on_track',
+        progress: { percent: 60 },
+        stages: [{ key: 'production', label: 'Production', state: 'current' }],
+      },
+      next_step: {
+        canonical_stage_label: 'Production',
+        is_mine: true,
+        owner_role: 'manager',
+        waiting_label: 'Waiting for the manager',
+        next_action: { key: 'advance_production', label: 'Advance production', actor: 'manager' },
+      },
+    })
+    expect(item).toMatchObject({
+      id: 42,
+      code: 'MJ-42',
+      description: 'Business cards',
+      client: 'Amina',
+      stageLabel: 'Production',
+      progress: 60,
+      needs: true,
+      overdue: false,
+      at: '2026-12-28T10:00:00Z',
+    })
+    expect(item.nextAction).toMatchObject({ code: 'advance_production', label: 'Advance production', actor: 'manager' })
   })
 
   it('marks the current production stage overdue without losing Finishing', () => {

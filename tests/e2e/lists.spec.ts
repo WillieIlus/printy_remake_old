@@ -19,7 +19,14 @@ for (const r of ROWS) {
   test(`${r.from}: a row opens its record`, async ({ page }) => {
     await signIn(page, r.role, { [r.api]: r.reply })
     await page.goto(r.from)
-    await page.getByRole('main').getByText(r.row).click()
+    if (r.from === '/manager/jobs') {
+      // My Jobs is the two-pane workspace: selecting a row previews it, then
+      // the detail panel's action opens the full job page.
+      await page.getByRole('main').getByRole('button', { name: new RegExp(r.row) }).first().click()
+      await page.getByRole('link', { name: /open job/i }).click()
+    } else {
+      await page.getByRole('main').getByText(r.row).click()
+    }
     await expect(page).toHaveURL(r.to)
   })
 }

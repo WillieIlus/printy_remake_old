@@ -1,4 +1,10 @@
 <script setup lang="ts">
+import {
+  productionBreakdownLines,
+  productionBreakdownTotal,
+  type ProductionBreakdownLine,
+} from '~/utils/productionBreakdown'
+
 const id = Number(useRoute().params.id)
 const detail = useResource(async () => (await api(`dashboard/partner/quotes/${id}/`)).quote)
 const card = useResource(async () => (await api(`quote-cards/request/${id}/`)).quotes?.[0])
@@ -67,7 +73,9 @@ async function prepare() {
 async function send() {
   const body = speed.value === 'standard' ? {} : { speed_tier: speed.value }
   const result = await run(() => api(`dashboard/partner/quotes/${id}/send-to-client/`, { method: 'POST', body }), 'Quote sent to the client.')
-  if (result) { sent.value = result; prepared.value = null; options.value = null; reload() }
+  // The sent price is the backend's prepared price. Locally adjusted breakdown
+  // quantities were only a what-if, so the Money card goes back to backend numbers.
+  if (result) { sent.value = result; prepared.value = null; options.value = null; resetBreakdownEdits(); reload() }
 }
 async function decline() {
   if (await run(() => api(`dashboard/partner/quotes/${id}/decline/`, { method: 'POST', body: { reason: declineReason.value } }), 'Request declined.')) reload()
@@ -89,39 +97,89 @@ async function artwork(action: 'approve' | 'manager_holds' | 'request_changes') 
   reload()
 }
 
-type BreakdownItem = { key: string; label: string; unitLabel: string; side?: string; qty: number; unitPrice: number }
-const breakdown = ref<BreakdownItem[]>([])
-const breakdownSource = computed<any>(() => (
-  prepared.value?.preview_snapshot
-  || prepared.value?.pricing_snapshot
-  || response.value?.pricing_snapshot?.selected_shops?.[0]?.preview
-  || response.value?.pricing_snapshot
-  || q.value?.pricing_snapshot
-  || {}
-))
-function num(value: any): number {
-  const n = Number(value)
-  return Number.isFinite(n) && n >= 0 ? n : 0
-}
-watch(breakdownSource, (src) => {
-  if (!src) return
-  const paperQty = num(src.sheets ?? src.paper_sheets ?? src.paper_count ?? src.quantity ?? asked.value?.quantity ?? 0)
-  const paperUnit = num(src.paper_unit_price ?? src.sheet_price ?? src.paper_price_per_sheet ?? 0)
-  const lamQty = num(src.laminated_sheets ?? src.lamination_sheets ?? src.lamination_count ?? 0)
-  const lamUnit = num(src.lamination_unit_price ?? src.lamination_price_per_sheet ?? 0)
-  const lamSides = src.lamination_sides || src.lamination_type || ''
-  const finQty = num(src.finishing_qty ?? src.finishing_count ?? (num(src.finishing_cost) > 0 ? 1 : 0))
-  const finUnit = num(src.finishing_unit_price ?? src.finishing_cost ?? 0)
-  const cutQty = num(src.cutting_qty ?? src.cutting_count ?? (num(src.cutting_cost) > 0 ? 1 : 0))
-  const cutUnit = num(src.cutting_unit_price ?? src.cutting_cost ?? 0)
-  breakdown.value = [
-    { key: 'paper', label: 'Paper', unitLabel: 'sheets', qty: paperQty, unitPrice: paperUnit },
-    { key: 'lamination', label: 'Lamination', unitLabel: 'sheets', side: lamSides ? words(String(lamSides).toLowerCase()) : 'Single / Double', qty: lamQty, unitPrice: lamUnit },
-    { key: 'finishing', label: 'Finishing', unitLabel: 'pcs', qty: finQty, unitPrice: finUnit },
-    { key: 'cutting', label: 'Cutting', unitLabel: 'cuts', qty: cutQty, unitPrice: cutUnit },
-  ]
+// The Money breakdown is the backend's own pricing, never fields guessed here:
+// shop-options rows carry `preview_snapshot` (paper / printing / finishings with
+// per-sheet prices), `cost_lines` and `production_breakdown`. The selected
+// shop's option wins; the last priced option is kept after sending so the card
+// does not fall back to blank/zero rows; saved snapshots are the last resort.
+const selectedOption = computed<any>(() => options.value?.find(o => o.shop_id === shopId.value) || null)
+const pricedBreakdown = ref<any>(null)
+watch(selectedOption, (option) => {
+  if (option && (option.preview_snapshot || option.cost_lines || option.production_breakdown)) {
+    pricedBreakdown.value = { ...option }
+  }
 }, { immediate: true })
-const breakdownTotal = computed(() => breakdown.value.reduce((sum, item) => sum + item.qty * item.unitPrice, 0))
+watch(shopId, () => resetBreakdownEdits())
+watch(quantity, () => { pricedBreakdown.value = null; resetBreakdownEdits() })
+
+const backendBreakdown = ref<any>(null)
+const backendBreakdownFor = ref<string | null>(null)
+async function loadBackendBreakdown() {
+  const quoteId = q.value?.id
+  if (!quoteId) return
+  // A sent/prepared quote only: preview-pricing re-prices the request's spec
+  // with the backend engine, so its lines reconcile with the totals below.
+  // Before any price exists there is nothing truthful to show yet.
+  if (!response.value?.id && !q.value.printer_payout && !q.value.production_cost && !prepared.value) return
+  const shop = response.value?.shop ?? shopId.value
+  const key = `${quoteId}:${asked.value.quantity ?? ''}:${shop ?? ''}`
+  if (backendBreakdownFor.value === key) return
+  backendBreakdownFor.value = key
+  try {
+    const body = shop ? { shop_id: shop } : {}
+    const result = await api(`dashboard/manager/quote-requests/${id}/preview-pricing/`, { method: 'POST', body })
+    backendBreakdown.value = result?.breakdown || result?.eligible_shops?.find((s: any) => s.cost_lines) || null
+  } catch {
+    backendBreakdown.value = null
+  }
+}
+watch(
+  () => [q.value?.id ?? null, asked.value.quantity ?? null, response.value?.id ?? null] as const,
+  ([quoteId]) => {
+    if (quoteId && !selectedOption.value && !pricedBreakdown.value) void loadBackendBreakdown()
+  },
+  { immediate: true },
+)
+
+// Quantities are adjustable (numbers only — unit prices are the backend's).
+const breakdownQtyEdits = ref<Record<string, number>>({})
+const breakdownEdited = ref(false)
+function resetBreakdownEdits() {
+  breakdownQtyEdits.value = {}
+  breakdownEdited.value = false
+}
+function onBreakdownQty(key: string, event: Event) {
+  const value = Math.max(0, Math.floor(Number((event.target as HTMLInputElement).value) || 0))
+  breakdownQtyEdits.value = { ...breakdownQtyEdits.value, [key]: value }
+  breakdownEdited.value = true
+}
+const baseBreakdown = computed<ProductionBreakdownLine[]>(() => productionBreakdownLines(
+  selectedOption.value,
+  pricedBreakdown.value,
+  prepared.value,
+  backendBreakdown.value,
+  response.value?.response_snapshot,
+  response.value,
+  q.value,
+))
+const breakdown = computed<ProductionBreakdownLine[]>(() => baseBreakdown.value.map(item => ({
+  ...item,
+  quantity: breakdownQtyEdits.value[item.key] ?? item.quantity,
+})))
+const breakdownTotal = computed(() => productionBreakdownTotal(breakdown.value))
+// What the breakdown adds up to, with the manager's adjusted numbers counting
+// only after they actually change one. Untouched, the backend's own split
+// figures stand (printer payout can differ from the raw production subtotal
+// by the printer-side fee component).
+const moneyPrinterGets = computed(() => {
+  if (breakdownEdited.value) return breakdownTotal.value
+  const backend = q.value?.printer_payout ?? prepared.value?.printer_payout
+  return backend !== null && backend !== undefined ? backend : (breakdownTotal.value || q.value?.production_cost)
+})
+const moneyProduction = computed(() => {
+  if (breakdownEdited.value) return breakdownTotal.value
+  return q.value?.production_cost ?? prepared.value?.printer_total ?? (breakdownTotal.value || null)
+})
 </script>
 <template>
   <AppShell>
@@ -216,39 +274,48 @@ const breakdownTotal = computed(() => breakdown.value.reduce((sum, item) => sum 
             </section>
             <section class="app-surface role-info-card p-5">
               <h2 class="font-bold text-ink">Money</h2>
-              <div class="role-display mt-3 rounded-lg p-3 text-sm">
+              <div v-if="breakdown.length" class="role-display mt-3 rounded-lg p-3 text-sm">
                 <p class="mb-2 text-xs font-semibold uppercase tracking-wide text-muted">Production breakdown</p>
                 <div class="space-y-2.5">
                   <div v-for="item in breakdown" :key="item.key" class="flex flex-wrap items-center justify-between gap-2 border-b border-line/60 pb-2 last:border-b-0 last:pb-0">
                     <div class="min-w-0">
-                      <p class="font-medium text-ink">{{ item.label }}<span v-if="item.key === 'lamination'" class="ml-1 text-[11px] font-normal text-muted">({{ item.side }})</span></p>
+                      <p class="font-medium text-ink">{{ item.label }}<span v-if="item.sideLabel" class="ml-1 text-[11px] font-normal text-muted">({{ item.sideLabel }})</span></p>
+                      <p v-if="item.detail" class="text-[11px] text-muted">{{ item.detail }}</p>
                       <p class="text-[11px] text-muted">{{ money(item.unitPrice) }} / {{ item.unitLabel }}</p>
                     </div>
                     <div class="flex items-center gap-2">
-                      <select v-if="item.key === 'lamination'" v-model="item.side" class="field h-8! w-24! px-2! py-0! text-xs" aria-label="Lamination sides">
-                        <option value="Single sided">Single</option>
-                        <option value="Double sided">Double</option>
-                      </select>
-                      <input v-model.number="item.qty" type="number" min="0" step="1" class="field h-8! w-16! px-2! py-0! text-right text-xs tabular-nums" :aria-label="`${item.label} quantity`">
-                      <span class="w-16 text-right font-medium tabular-nums text-ink">{{ money(item.qty * item.unitPrice) }}</span>
+                      <input
+                        v-if="item.editable"
+                        :value="item.quantity"
+                        type="number"
+                        min="0"
+                        step="1"
+                        class="field h-8! w-16! px-2! py-0! text-right text-xs tabular-nums"
+                        :aria-label="`${item.label} quantity`"
+                        @input="onBreakdownQty(item.key, $event)"
+                      >
+                      <span v-else class="w-16 text-right text-xs tabular-nums text-muted">{{ item.quantity }} {{ item.unitLabel }}</span>
+                      <span class="w-16 text-right font-medium tabular-nums text-ink">{{ money(item.quantity * item.unitPrice) }}</span>
                     </div>
                   </div>
                 </div>
-                <div v-if="breakdownTotal > 0" class="mt-2.5 flex justify-between border-t border-line pt-2 text-xs font-semibold text-ink">
+                <div class="mt-2.5 flex justify-between border-t border-line pt-2 text-xs font-semibold text-ink">
                   <span>Breakdown subtotal</span>
                   <span class="tabular-nums">{{ money(breakdownTotal) }}</span>
                 </div>
+                <p v-if="breakdownEdited" class="mt-1.5 text-[11px] text-muted">Quantities adjusted above — the subtotal follows your numbers. Unit prices are the printer's from the backend pricing.</p>
               </div>
+              <p v-else-if="q.printer_payout || q.production_cost" class="mt-3 text-xs text-muted">Production breakdown is available after Find production prices.</p>
               <dl class="role-display mt-3 space-y-1 rounded-lg p-3 text-sm">
                 <div class="flex justify-between"><dt class="text-muted">Client total</dt><dd class="font-bold text-ink">{{ money(q.client_total) }}</dd></div>
                 <div v-if="response?.speed?.label" class="flex justify-between gap-3"><dt class="text-muted">Speed</dt><dd class="text-right text-ink">{{ response.speed.label }}<span v-if="response.speed.turnaround_hours" class="block text-xs text-muted">about {{ response.speed.turnaround_hours }} working hours</span></dd></div>
                 <template v-if="q.printer_payout">
-                  <div class="flex justify-between"><dt class="text-muted">Printer gets</dt><dd>{{ money(breakdownTotal > 0 ? breakdownTotal : q.printer_payout) }}</dd></div>
+                  <div class="flex justify-between"><dt class="text-muted">Printer gets</dt><dd>{{ money(moneyPrinterGets) }}</dd></div>
                   <div class="flex justify-between"><dt class="text-muted">Printy fee</dt><dd>{{ money(q.printy_fee) }}</dd></div>
                   <div class="flex justify-between"><dt class="text-muted">You get</dt><dd class="font-bold text-ink">{{ money(q.manager_payout) }}</dd></div>
                 </template>
                 <template v-else>
-                  <div class="flex justify-between"><dt class="text-muted">Production</dt><dd>{{ money(breakdownTotal > 0 ? breakdownTotal : q.production_cost) }}</dd></div>
+                  <div class="flex justify-between"><dt class="text-muted">Production</dt><dd>{{ money(moneyProduction) }}</dd></div>
                   <div class="flex justify-between"><dt class="text-muted">Your margin</dt><dd>{{ money(q.manager_margin ?? q.gross_margin) }}</dd></div>
                 </template>
               </dl>

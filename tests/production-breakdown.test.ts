@@ -68,22 +68,31 @@ const costLines = [
 ]
 
 describe('production breakdown from the pricing engine preview', () => {
-  it('splits paper and printing with the backend per-sheet prices', () => {
+  it('combines paper and printing into one row over the same sheet count', () => {
     const lines = productionBreakdownLines({ preview_snapshot: preview })
-    expect(lines.map(l => l.component)).toEqual(['paper', 'printing', 'lamination', 'cutting'])
+    expect(lines.map(l => l.component)).toEqual(['paper_printing', 'lamination', 'cutting'])
 
-    const paper = lines[0]!
-    expect(paper.label).toBe('Paper')
-    expect(paper.detail).toContain('SRA3 300gsm')
-    expect(paper.quantity).toBe(10)
-    expect(paper.unitPrice).toBe(20)
-    expect(paper.total).toBe(200)
+    const combined = lines[0]!
+    expect(combined.label).toBe('Paper + printing')
+    expect(combined.detail).toContain('SRA3 300gsm')
+    expect(combined.detail).toContain('Main Press')
+    expect(combined.quantity).toBe(10)
+    expect(combined.unitPrice).toBe(55)
+    expect(combined.total).toBe(550)
+    // The backend split rates ride along for display.
+    expect(combined.paperUnitPrice).toBe(20)
+    expect(combined.printingUnitPrice).toBe(35)
+    expect(combined.sideLabel).toBe('Single sided')
+  })
 
-    const printing = lines[1]!
-    expect(printing.quantity).toBe(10)
-    expect(printing.unitPrice).toBe(35)
-    expect(printing.total).toBe(350)
-    expect(printing.sideLabel).toBe('Single sided')
+  it('keeps paper and printing separate if the backend ever charges different sheet counts', () => {
+    const lines = productionBreakdownLines({
+      cost_lines: [
+        { component: 'paper', label: 'Paper', quantity: 9, unit: 'sheet', unit_price_kes: '20.00', total_kes: '180.00' },
+        { component: 'printing', label: 'Printing', quantity: 10, unit: 'sheet', unit_price_kes: '35.00', total_kes: '350.00' },
+      ],
+    })
+    expect(lines.map(l => l.component)).toEqual(['paper', 'printing'])
   })
 
   it('reads lamination as double sided with its effective per-sheet price, and separates cutting', () => {
@@ -125,10 +134,11 @@ describe('production breakdown from the pricing engine preview', () => {
 describe('production breakdown from manager cost lines', () => {
   it('keeps the merged stock + printing line and classifies lamination by label', () => {
     const lines = productionBreakdownLines({ cost_lines: costLines })
-    expect(lines.map(l => l.component)).toEqual(['stock_printing', 'lamination', 'cutting'])
+    expect(lines.map(l => l.component)).toEqual(['paper_printing', 'lamination', 'cutting'])
+    expect(lines[0]!.label).toBe('Paper + printing')
     expect(lines[0]!.quantity).toBe(10)
     expect(lines[0]!.unitPrice).toBe(55)
-    expect(lines[0]!.detail).toContain('10 sheets')
+    expect(lines[0]!.detail).toContain('SRA3 300gsm')
 
     const lamination = lines[1]!
     expect(lamination.sideLabel).toBe('Double sided')
@@ -146,7 +156,17 @@ describe('production breakdown from manager cost lines', () => {
 
   it('prefers the preview split when a shop option carries both shapes', () => {
     const lines = productionBreakdownLines({ preview_snapshot: preview, cost_lines: costLines })
-    expect(lines.map(l => l.component)).toEqual(['paper', 'printing', 'lamination', 'cutting'])
+    expect(lines.map(l => l.component)).toEqual(['paper_printing', 'lamination', 'cutting'])
+    expect(lines[0]!.paperUnitPrice).toBe(20)
+  })
+
+  it('classifies round corners from the finishing label', () => {
+    const lines = productionBreakdownLines({
+      cost_lines: [
+        { component: 'finishing', label: 'Round Cornering Piece', spec: '', quantity: 100, unit: 'piece', unit_price_kes: '1.00', total_kes: '100.00' },
+      ],
+    })
+    expect(lines[0]).toMatchObject({ component: 'round_corners', quantity: 100, unitPrice: 1, unitLabel: 'pcs', total: 100 })
   })
 })
 
@@ -158,8 +178,8 @@ describe('production breakdown fallbacks', () => {
         finishing_cost: '500.00', setup_cost: '25.00', production_cost: '1075.00',
       },
     })
-    expect(lines.map(l => l.component)).toEqual(['paper', 'printing', 'finishing', 'setup'])
-    expect(lines[0]).toMatchObject({ quantity: 10, unitPrice: 20, total: 200 })
+    expect(lines.map(l => l.component)).toEqual(['paper_printing', 'finishing', 'setup'])
+    expect(lines[0]).toMatchObject({ quantity: 10, unitPrice: 55, total: 550, paperUnitPrice: 20, printingUnitPrice: 35 })
     expect(productionBreakdownTotal(lines)).toBe(1075)
   })
 
@@ -167,7 +187,7 @@ describe('production breakdown fallbacks', () => {
     const lines = productionBreakdownLines({
       pricing_snapshot: { selected_shops: [{ id: 3, preview }] },
     })
-    expect(lines.map(l => l.component)).toContain('paper')
+    expect(lines.map(l => l.component)).toContain('paper_printing')
   })
 
   it('returns no lines (never KES 0 rows) when the backend sent no breakdown', () => {

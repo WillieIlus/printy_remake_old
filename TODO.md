@@ -78,6 +78,18 @@ Still open:
 
 - [ ] Apply `backend-patches/printy_api-realtime.patch` after the validated copy-rewrite and shared-Redis prerequisite state, then deploy through the normal backend flow. It adds authenticated SSE, typing, presence, and post-commit event publication with polling fallback. See `docs/realtime.md` for behavior, apply order, validation, and the real-Redis limitation. The frontend integration is in this branch; no production deployment has been performed.
 
+## Money card finishing add-ons backend
+
+- [ ] Apply `backend-patches/printy_api-manager-quote-addons.patch` to `printy_api`
+      and deploy it. It lets the manager Money card's optional Lamination and
+      Round corners add-ons re-price through shop-options/preview-pricing
+      (`corner_rounding`/`finishings` pass-through plus the production-matching
+      requirement). Lamination already prices on the current backend; round
+      corners need this patch — until it is deployed the Money card says so
+      instead of inventing a price. The patch was verified with
+      `git apply --check` against `printy_api` main and `py_compile`; it has
+      not been applied to production by this frontend branch.
+
 ## Calculator design (`/quote`)
 
 - [ ] Add the Aglet Sans files to `public/fonts/` and `url()` sources to

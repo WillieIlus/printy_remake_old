@@ -26,6 +26,9 @@ export type ProductionBreakdownLine = {
   unitPrice: number
   total: number
   editable: boolean
+  /** Set only on the combined paper+printing line: the backend's split rates. */
+  paperUnitPrice?: number
+  printingUnitPrice?: number
 }
 
 type Rec = Record<string, any>
@@ -75,6 +78,10 @@ function isCutting(label: string, slugLike: string) {
   return /cut/.test(`${label} ${slugLike}`.toLowerCase())
 }
 
+function isCorner(label: string, slugLike: string) {
+  return /corner/.test(`${label} ${slugLike}`.toLowerCase())
+}
+
 function unitLabelFor(unit: any, component: string): string {
   const text = String(unit || '').trim().toLowerCase()
   if (['sheet', 'sheets', 'per_sheet'].includes(text)) return 'sheets'
@@ -85,12 +92,56 @@ function unitLabelFor(unit: any, component: string): string {
   if (['sqm', 'per_sqm', 'area'].includes(text)) return 'sqm'
   if (text) return text
   if (component === 'cutting') return 'cuts'
-  if (['paper', 'printing', 'stock_printing', 'lamination'].includes(component)) return 'sheets'
+  if (['paper', 'printing', 'stock_printing', 'paper_printing', 'lamination'].includes(component)) return 'sheets'
   return 'pcs'
 }
 
 function line(partial: Omit<ProductionBreakdownLine, 'key'>, index: number): ProductionBreakdownLine {
   return { ...partial, key: `${partial.component}-${partial.label}-${index}` }
+}
+
+/**
+ * Paper and printing are always charged over the same sheet count, so they
+ * read as ONE row (the backend's own stock+printing figure for digital
+ * prints). The split rates stay on the line so the card can still show what
+ * the paper and the printing each cost per sheet. Quantities that somehow
+ * differ are kept separate rather than silently merged.
+ */
+function combinePaperAndPrinting(lines: ProductionBreakdownLine[]): ProductionBreakdownLine[] {
+  const paperIndex = lines.findIndex(item => item.component === 'paper')
+  const printingIndex = lines.findIndex(item => item.component === 'printing')
+  if (paperIndex === -1 || printingIndex === -1) {
+    return lines.map(item => (item.component === 'stock_printing'
+      ? {
+        ...item,
+        component: 'paper_printing',
+        label: 'Paper + printing',
+        detail: item.label.toLowerCase().includes('paper') && item.label.toLowerCase().includes('printing')
+          ? item.detail
+          : [item.label, item.detail].filter(Boolean).join(' · ') || undefined,
+      }
+      : item))
+  }
+  const paper = lines[paperIndex]!
+  const printing = lines[printingIndex]!
+  if (paper.quantity !== printing.quantity) return lines
+  const merged: ProductionBreakdownLine = {
+    ...paper,
+    key: `paper_printing-${paper.key}`,
+    component: 'paper_printing',
+    label: 'Paper + printing',
+    detail: [paper.detail, printing.detail].filter(Boolean).join(' · ') || undefined,
+    sideLabel: printing.sideLabel || paper.sideLabel,
+    quantity: paper.quantity,
+    unitPrice: paper.unitPrice + printing.unitPrice,
+    total: paper.total + printing.total,
+    editable: true,
+    paperUnitPrice: paper.unitPrice,
+    printingUnitPrice: printing.unitPrice,
+  }
+  return lines
+    .map((item, index) => (index === paperIndex ? merged : item))
+    .filter((_, index) => index !== printingIndex)
 }
 
 function linesFromPreview(preview: any): ProductionBreakdownLine[] {
@@ -145,11 +196,13 @@ function linesFromPreview(preview: any): ProductionBreakdownLine[] {
     if (total === null || total <= 0) continue
     const name = String(f.label || f.name || '')
     const slug = String(f.slug || '')
-    const component = isLamination(name, slug) ? 'lamination' : isCutting(name, slug) ? 'cutting' : 'finishing'
+    const component = isLamination(name, slug) ? 'lamination'
+      : isCorner(name, slug) ? 'round_corners'
+        : isCutting(name, slug) ? 'cutting' : 'finishing'
     const perSide = String(f.side_mode || '').toLowerCase() === 'per_selected_side'
     lines.push(line({
       component,
-      label: name || (component === 'lamination' ? 'Lamination' : component === 'cutting' ? 'Cutting' : 'Finishing'),
+      label: name || (component === 'lamination' ? 'Lamination' : component === 'round_corners' ? 'Round corners' : component === 'cutting' ? 'Cutting' : 'Finishing'),
       sideLabel: component === 'lamination' || perSide ? sideLabelFrom(f.selected_side, f.side_count) : undefined,
       unitLabel: unitLabelFor(f.unit || f.billing_basis, component),
       quantity: qty,
@@ -158,7 +211,7 @@ function linesFromPreview(preview: any): ProductionBreakdownLine[] {
       editable: true,
     }, index++))
   }
-  return lines
+  return combinePaperAndPrinting(lines)
 }
 
 const UNEDITABLE = new Set(['setup', 'waste', 'quantity_tier', 'misc'])
@@ -176,8 +229,9 @@ function linesFromCostLines(rawLines: any): ProductionBreakdownLine[] {
     if (total === null && backendUnit !== null) total = qty * backendUnit
     if (total === null || total <= 0) return
     const component = isLamination(label, rawComponent) ? 'lamination'
-      : rawComponent === 'cutting' || isCutting(label, rawComponent) ? 'cutting'
-        : rawComponent || 'finishing'
+      : isCorner(label, rawComponent) ? 'round_corners'
+        : rawComponent === 'cutting' || isCutting(label, rawComponent) ? 'cutting'
+          : rawComponent || 'finishing'
     const spec = String(item.spec || '')
     const sideLabel = ['lamination', 'printing', 'stock_printing'].includes(component)
       ? sideLabelFrom(item.selected_side, item.side_count, spec)
@@ -197,7 +251,7 @@ function linesFromCostLines(rawLines: any): ProductionBreakdownLine[] {
       editable: !UNEDITABLE.has(rawComponent),
     }, index))
   })
-  return lines
+  return combinePaperAndPrinting(lines)
 }
 
 function linesFromQuantityPricing(raw: any): ProductionBreakdownLine[] {
@@ -217,7 +271,7 @@ function linesFromQuantityPricing(raw: any): ProductionBreakdownLine[] {
   push('printing', 'Printing', sheets, firstNum(qp.click_cost), 'sheets')
   push('finishing', 'Finishing', 1, firstNum(qp.finishing_cost), 'job')
   push('setup', 'Setup', 1, firstNum(qp.setup_cost), 'job', false)
-  return lines
+  return combinePaperAndPrinting(lines)
 }
 
 function isPreviewShape(source: Rec): boolean {

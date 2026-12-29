@@ -105,24 +105,24 @@ const EMPTY: Record<UiRole, string> = {
 <template>
   <div>
     <PageHeader title="Messages" :subtitle="role === 'admin' ? 'Read-only. Every conversation belongs to a job.' : role === 'printer' ? 'You write to the print manager. The manager writes to the client.' : 'Every conversation belongs to a job or a quote.'" />
-    <section class="chat-shell">
+    <section class="chat-shell neu-surface neu-surface--shell">
       <DataState :loading="loaded.loading.value" :error="loaded.error.value" :empty="!chats.length" :empty-text="EMPTY[role]" @retry="loaded.reload">
         <div :class="['chat-top', { 'max-md:hidden': picked }]">
           <div class="chat-tabs" role="group" aria-label="Filter chats">
             <button v-for="[key, label] in TABS" :key="key" type="button" :aria-pressed="tab === key" @click="tab = key">{{ label }}<span v-if="totals[key]" class="chat-badge">{{ totals[key] > 99 ? '99+' : totals[key] }}</span></button>
           </div>
-          <input v-model="search" type="search" class="chat-search" aria-label="Search chats" placeholder="Search">
+          <input v-model="search" type="search" class="chat-search neu-input" aria-label="Search chats" placeholder="Search">
         </div>
         <div class="chat-panes">
-          <ul :class="['chat-list', { 'max-md:hidden': picked }]" aria-label="Chats">
+          <ul :class="['chat-list neu-rail', { 'max-md:hidden': picked }]" aria-label="Chats">
             <li v-for="c in shown" :key="c.key">
-              <button type="button" :class="['chat-item', { open: c.key === openKey, 'row-new': !!unreadOf(c) }]" :aria-current="c.key === openKey || undefined" @click="pick(c.key)">
+              <NeumorphicListItem :class="['chat-item', { open: c.key === openKey, 'row-new': !!unreadOf(c) }]" :aria-current="c.key === openKey || undefined" @click="pick(c.key)">
                 <ChatAvatar :name="nameOf(c)" :src="contacts[c.key]?.avatar_url" :online="contacts[c.key]?.online" :size="46" />
                 <span class="min-w-0 flex-1"><b class="block truncate">{{ nameOf(c) }}</b><span class="block truncate text-xs text-[#5f6575]">{{ c.topic }}</span></span>
                 <time v-if="c.at" :datetime="c.at" class="shrink-0 text-[10px] text-[#5f6575]">{{ formatRelative(c.at) }}</time>
-                <span v-if="mentionsOf(c)" class="chat-badge mention" :aria-label="`${mentionsOf(c)} unread mentions`">@ {{ mentionsOf(c) }}</span>
-                <span v-else-if="unreadOf(c)" class="chat-badge" :aria-label="`${unreadOf(c)} unread`">{{ unreadOf(c) > 99 ? '99+' : unreadOf(c) }}</span>
-              </button>
+                <NeumorphicBadge v-if="mentionsOf(c)" class="chat-badge mention" :aria-label="`${mentionsOf(c)} unread mentions`">@ {{ mentionsOf(c) }}</NeumorphicBadge>
+                <NeumorphicBadge v-else-if="unreadOf(c)" class="chat-badge" :aria-label="`${unreadOf(c)} unread`">{{ unreadOf(c) > 99 ? '99+' : unreadOf(c) }}</NeumorphicBadge>
+              </NeumorphicListItem>
             </li>
             <li v-if="!shown.length" class="px-5 py-8 text-center text-sm text-[#5f6575]">{{ search ? 'No chat matches your search.' : tab === 'unread' ? 'You have read everything.' : 'Nobody has mentioned you.' }}</li>
           </ul>

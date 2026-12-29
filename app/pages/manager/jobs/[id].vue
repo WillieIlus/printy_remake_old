@@ -88,7 +88,7 @@ useJobNews(id, reload)
     <DataState :loading="card.loading.value" :error="card.error.value" @retry="reload">
       <template v-if="job">
         <PageHeader back="/manager/jobs" :kicker="job.code" :title="row ? `${words(row.product_label)} for ${row.client_name}` : 'Managed job'" :subtitle="job.owner?.label"><StatusBadge v-bind="badge" /></PageHeader>
-        <section class="app-surface role-info-card p-5">
+        <NeumorphicSurface as="section" variant="raised" class="role-info-card p-5">
           <StageList
             :stages="job.ticket?.stages || job.workflow?.stages || []"
             :job="job"
@@ -99,8 +99,8 @@ useJobNews(id, reload)
             :connection="connection"
             :refresh="reload"
           />
-        </section>
-        <section v-if="job.qc" class="app-surface role-info-card mt-5 p-5" data-testid="qc-status">
+        </NeumorphicSurface>
+        <NeumorphicSurface v-if="job.qc" as="section" variant="raised" class="role-info-card mt-5 p-5" data-testid="qc-status">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <h2 class="font-bold text-ink">Quality check</h2>
             <span class="mini-label rounded-full border border-line px-2 py-1" :class="{ 'text-danger': job.qc.blockers?.length }">{{ job.qc.label }}</span>
@@ -110,10 +110,10 @@ useJobNews(id, reload)
             <li v-for="blocker in job.qc.blockers" :key="blocker.code">{{ blocker.label }}</li>
           </ul>
           <p v-if="job.speed?.label" class="mt-2 text-xs text-muted">Client speed: {{ job.speed.label }}<span v-if="job.speed.turnaround_hours"> · about {{ job.speed.turnaround_hours }} working hours</span></p>
-        </section>
+        </NeumorphicSurface>
         <div class="mt-5 grid items-start gap-5 lg:grid-cols-[minmax(0,1.4fr)_minmax(280px,1fr)]">
           <div class="space-y-5">
-            <section class="app-surface p-5" :class="actionPanel ? 'role-action-card' : 'role-info-card'">
+            <NeumorphicSurface as="section" :variant="actionPanel ? 'dark' : 'raised'" class="p-5" :class="actionPanel ? 'role-action-card' : 'role-info-card'">
               <h2 class="font-bold text-ink">Next step</h2>
               <p v-if="!job.problem && !checking" class="mt-1 text-sm text-muted">{{ next?.label }}</p>
               <form v-if="genericAction" class="mt-3 space-y-3" @submit.prevent="act">
@@ -122,32 +122,32 @@ useJobNews(id, reload)
                   <select id="shop" v-model="shopId" class="field" required><option v-for="s in shops.data.value || []" :key="s.id" :value="s.id">{{ s.name }} · {{ s.city }}</option></select>
                 </div>
                 <input v-model="note" class="field" aria-label="Note" placeholder="Note (optional)">
-                <button class="btn btn-primary" :disabled="busy">{{ next.label }}</button>
+                <NeumorphicButton type="submit" variant="primary" :disabled="busy">{{ next.label }}</NeumorphicButton>
               </form>
               <ArtworkUpload v-if="canUploadArtwork" class="mt-3" :job-id="id" :busy="busy" @uploaded="reload" />
               <div v-if="canReviewArtwork" class="mt-3 flex flex-wrap gap-2">
-                <button type="button" class="btn btn-secondary" :disabled="busy" @click="artwork('manager_approve')">Approve artwork</button>
-                <button type="button" class="btn btn-quiet" :disabled="busy" @click="artwork('manager_request_changes')">Request artwork changes</button>
+                <NeumorphicButton type="button" variant="secondary" :disabled="busy" @click="artwork('manager_approve')">Approve artwork</NeumorphicButton>
+                <NeumorphicButton type="button" variant="quiet" :disabled="busy" @click="artwork('manager_request_changes')">Request artwork changes</NeumorphicButton>
               </div>
               <HandoverCode v-if="hasDelivery" class="mt-3" :code="sentCode" :received="['completed', 'closed'].includes(row?.status)" :delivered-at="deliveredAt" />
               <HandoverForm v-else-if="canDispatch" class="mt-3" :busy="busy || dispatchBusy" @dispatch="dispatch" />
               <p v-if="dispatchError" class="mt-3 text-sm text-danger" role="alert">{{ dispatchError }}</p>
               <QualityCheck v-if="checking" class="mt-3" :job-id="id" :sent-back="job.problem?.note" @done="reload" />
               <JobProblem v-else class="mt-4" :job-id="id" role="manager" :problem="job.problem" :status="row?.status" @done="reload" />
-            </section>
+            </NeumorphicSurface>
             <JobMessages :job-id="id" role="manager" :names="{ client: row?.client_name, printer: row?.assigned_shop_name }" />
           </div>
           <aside class="space-y-5">
             <DisputeForm :job-id="id" :disputed="row?.status === 'disputed'" @opened="reload" />
-            <section class="app-surface role-info-card p-5">
+            <NeumorphicSurface as="section" variant="raised" class="role-info-card p-5">
               <h2 class="font-bold text-ink">Files</h2>
-              <ul class="role-display mt-2 space-y-2 rounded-lg p-3 text-sm"><li v-for="f in asList(files.data.value)" :key="f.id"><FilePreviewLink :file="f" /></li></ul>
+              <NeumorphicInset as="ul" class="role-display mt-2 space-y-2 rounded-lg p-3 text-sm"><li v-for="f in asList(files.data.value)" :key="f.id"><FilePreviewLink :file="f" /></li></NeumorphicInset>
               <p v-if="!asList(files.data.value).length" class="mt-2 text-sm text-muted">No files yet.</p>
-            </section>
-            <section class="app-surface role-info-card p-5">
+            </NeumorphicSurface>
+            <NeumorphicSurface as="section" variant="raised" class="role-info-card p-5">
               <h2 class="font-bold text-ink">History</h2>
-              <ol class="role-display mt-3 space-y-2 rounded-lg p-3 text-sm"><li v-for="e in history" :key="e.id"><b class="text-ink">{{ e.title }}</b><span class="block text-xs text-muted">{{ e.actor?.name }} · {{ dateTime(e.at) }}</span></li></ol>
-            </section>
+              <NeumorphicInset as="ol" class="role-display mt-3 space-y-2 rounded-lg p-3 text-sm"><li v-for="e in history" :key="e.id"><b class="text-ink">{{ e.title }}</b><span class="block text-xs text-muted">{{ e.actor?.name }} · {{ dateTime(e.at) }}</span></li></NeumorphicInset>
+            </NeumorphicSurface>
           </aside>
         </div>
       </template>

@@ -97,7 +97,7 @@ function mention() {
 }
 </script>
 <template>
-  <div class="chat-thread">
+  <div class="chat-thread neu-pane">
     <header class="chat-head">
       <button v-if="back" type="button" class="chat-tool md:hidden" aria-label="Back to all chats" @click="emit('back')"><ArrowLeft :size="19" /></button>
       <ChatAvatar :name="name" :src="person?.avatar_url" :online="person?.online" :size="46" preview />
@@ -148,7 +148,7 @@ function mention() {
     </div>
     <form v-if="chat.canReply" class="chat-compose" @submit.prevent="send">
       <button type="button" class="chat-tool" :aria-label="`Mention ${name}`" title="Mention" @click="mention"><AtSign :size="18" /></button>
-      <textarea ref="box" v-model="draft" rows="1" maxlength="2000" :aria-label="`Message to ${name}`" placeholder="Type a message" @keydown="onKey" />
+      <textarea ref="box" v-model="draft" class="neu-input" rows="1" maxlength="2000" :aria-label="`Message to ${name}`" placeholder="Type a message" @keydown="onKey" />
       <button class="chat-send" :disabled="busy || !draft.trim()" aria-label="Send message"><SendHorizontal :size="18" /></button>
     </form>
   </div>

@@ -4,10 +4,10 @@ import {
   MessageCircle, Package, RefreshCw, Search, Settings2, UserRound, Wifi,
 } from 'lucide-vue-next'
 import {
-  activeJobCount, activityItems, completedThisWeek, dateLabel, dueAt, finiteNumber, formatQuantity,
-  isOverdue, jobCode, jobStatus, managerStages, nextAction, needsYou, ownerLabel,
+  activityItems, dateLabel, dueAt, formatQuantity,
+  isOverdue, jobCode, jobStatus, managerStages, managerSummaryCounts, nextAction, needsYou, ownerLabel,
   productionSteps, progressPercent, productFor, quantityFor,
-  remainingLabel, serverNow, timeLabel, timelineItems, unreadNotificationCount,
+  remainingLabel, serverNow, timeLabel, timelineItems,
 } from '~/utils/managerDashboard'
 import { appRoute } from '~/utils/format'
 import type { UiRole } from '~/composables/useAuth'
@@ -186,27 +186,21 @@ const connectionDescription = computed(() => connection.value === 'live'
     : connection.value === 'offline' ? 'Live updates are offline. Use Refresh to retry.' : 'Connecting to Printy…')
 const fallbackPolling = computed(() => connection.value === 'reconnecting' ? 'Active' : 'Standby')
 
-const completedCount = computed(() => {
-  if (!jobsResource.data.value) return null
-  return jobs.value.filter((row) => (
-    String(row?.status || '').toLowerCase() === 'completed'
-    || Boolean(row?.workflow?.completed || row?.workflow?.completed_at || row?.completed_at)
-  )).length
-})
-const needsYouCount = computed(() => {
-  const fromAttention = finiteNumber(attention.data.value?.jobs)
-  const fromJobs = jobsResource.data.value ? jobs.value.filter((row) => needsYou(row)).length : null
-  if (fromAttention === null) return fromJobs
-  if (fromJobs !== null && fromJobs > fromAttention) return fromJobs
-  return fromAttention
-})
+const summaryCounts = computed(() => managerSummaryCounts({
+  attention: attention.data.value,
+  counts: counts.data.value,
+  jobs: jobs.value,
+  jobsLoaded: Boolean(jobsResource.data.value),
+  quotes: quotes.value,
+  quotesLoaded: Boolean(quotesResource.data.value),
+}))
 const summaryCards = computed(() => [
-  { key: 'needs', label: 'Needs You', subtitle: 'Jobs needing action', value: needsYouCount.value, to: '/manager/jobs', icon: ClipboardList, tone: 'orange' },
-  { key: 'active', label: 'In Progress', subtitle: 'Jobs active', value: activeJobCount(jobsResource.data.value ? jobs.value : null), to: '/manager/jobs', icon: Settings2, tone: 'charcoal' },
-  { key: 'quotes', label: 'Quotes Received', subtitle: 'Quote requests', value: quotesResource.data.value ? quotes.value.length : null, to: '/manager/quotes', icon: ClipboardList, tone: 'blue' },
-  { key: 'completed', label: 'Completed', subtitle: 'Total completed', value: completedCount.value, to: '/manager/jobs', icon: CheckCircle2, tone: 'green' },
-  { key: 'overdue', label: 'Overdue', subtitle: 'Needs attention', value: jobsResource.data.value ? jobs.value.filter((row) => isOverdue(row)).length : null, to: '/manager/jobs', icon: CircleAlert, tone: 'red' },
-  { key: 'messages', label: 'Unread Notifications', subtitle: 'Unread', value: unreadNotificationCount(counts.data.value), to: '/manager/notifications', icon: MessageCircle, tone: 'purple' },
+  { key: 'needs', label: 'Needs You', subtitle: 'Jobs needing your action', value: summaryCounts.value.needsYou, to: '/manager/jobs', icon: ClipboardList, tone: 'orange' },
+  { key: 'active', label: 'In Progress', subtitle: 'In production now', value: summaryCounts.value.inProgress, to: '/manager/jobs', icon: Settings2, tone: 'charcoal' },
+  { key: 'quotes', label: 'Quotes Received', subtitle: 'Quote requests received', value: summaryCounts.value.quotesReceived, to: '/manager/quotes', icon: ClipboardList, tone: 'blue' },
+  { key: 'completed', label: 'Completed', subtitle: 'Completed jobs', value: summaryCounts.value.completed, to: '/manager/jobs', icon: CheckCircle2, tone: 'green' },
+  { key: 'overdue', label: 'Overdue', subtitle: 'Past deadline and still open', value: summaryCounts.value.overdue, to: '/manager/jobs', icon: CircleAlert, tone: 'red' },
+  { key: 'messages', label: 'Unread Notifications', subtitle: 'Unread for you', value: summaryCounts.value.unreadNotifications, to: '/manager/notifications', icon: MessageCircle, tone: 'purple' },
 ])
 
 function selectJob(id: number) {
@@ -244,14 +238,14 @@ function donutStyle(percent: number | null) {
         </NuxtLink>
       </div>
 
-      <p v-if="counts.error.value || attention.error.value || quotesResource.error.value" class="manager-error" role="alert">
+      <p v-if="counts.error.value || attention.error.value || jobsResource.error.value || quotesResource.error.value" class="manager-error" role="alert">
         Some dashboard totals could not be loaded.
         <button type="button" @click="reloadAll">Try again</button>
       </p>
 
-      <section class="manager-summary" aria-label="Manager summary">
-        <NuxtLink v-for="card in summaryCards" :key="card.key" :to="card.to" :class="['manager-summary-card', `tone-${card.tone}`]">
-          <span class="manager-summary-icon"><component :is="card.icon" :size="26" :stroke-width="1.8" /></span>
+      <section class="manager-summary manager-summary--3x2" aria-label="Manager summary">
+        <NuxtLink v-for="card in summaryCards" :key="card.key" :to="card.to" :class="['neu-surface', 'manager-summary-card', `tone-${card.tone}`]">
+          <span :class="['neu-icon', 'manager-summary-icon', `neu-icon--${card.tone}`]"><component :is="card.icon" :size="26" :stroke-width="1.8" /></span>
           <span class="manager-summary-copy">
             <span :key="card.value ?? 'empty'" class="manager-counter manager-summary-value">{{ card.value ?? '—' }}</span>
             <span class="manager-summary-label">{{ card.label }}</span>
@@ -262,7 +256,7 @@ function donutStyle(percent: number | null) {
       </section>
 
       <div class="manager-main-grid">
-        <section class="manager-panel manager-jobs-panel">
+        <section class="neu-surface manager-panel manager-jobs-panel">
           <header class="manager-panel-header">
             <h2><Package :size="19" /> My Jobs</h2>
             <NuxtLink to="/manager/jobs">View all <ArrowRight :size="15" /></NuxtLink>
@@ -270,8 +264,8 @@ function donutStyle(percent: number | null) {
           <DataState :loading="jobsResource.loading.value && !jobs.length" :error="jobsResource.error.value" :empty="!jobs.length" empty-text="No managed jobs yet." @retry="jobsResource.reload">
             <ul v-if="jobViews.length" class="manager-job-list">
               <li v-for="view in jobViews" :key="view.row.id">
-                <button type="button" :class="['manager-job-row', 'relative overflow-hidden', { 'is-selected': Number(view.row.id) === Number(selectedId), 'is-needs': view.needs }]" :aria-pressed="Number(view.row.id) === Number(selectedId)" @click="selectJob(view.row.id)">
-                  <span class="manager-job-icon"><Package :size="25" :stroke-width="1.6" /></span>
+                <button type="button" :class="['neu-list-item', 'manager-job-row', 'relative overflow-hidden', { 'is-selected': Number(view.row.id) === Number(selectedId), 'is-needs': view.needs }]" :aria-pressed="Number(view.row.id) === Number(selectedId)" @click="selectJob(view.row.id)">
+                  <span class="neu-icon manager-job-icon"><Package :size="25" :stroke-width="1.6" /></span>
                   <span class="manager-job-copy">
                     <span class="manager-job-title"><b>{{ view.code }}</b><span :class="['manager-status', `tone-${view.status.tone}`]">{{ view.status.label }}</span></span>
                     <span class="manager-job-product">{{ view.product }}<template v-if="view.quantity"> · {{ view.quantity }} pcs</template></span>
@@ -297,7 +291,7 @@ function donutStyle(percent: number | null) {
           </DataState>
         </section>
 
-        <section class="manager-panel manager-selected-panel">
+        <section class="neu-surface manager-panel manager-selected-panel">
           <div v-if="selectedLoading" class="manager-state" role="status">Loading job…</div>
           <div v-else-if="selectedError" class="manager-state manager-state-error" role="alert">
             <p>{{ selectedError }}</p><button type="button" class="btn btn-secondary" @click="loadSelected">Try again</button>
@@ -346,7 +340,7 @@ function donutStyle(percent: number | null) {
       </div>
 
       <div class="manager-bottom-grid">
-        <section class="manager-panel manager-production-panel">
+        <section class="neu-surface manager-panel manager-production-panel">
           <header class="manager-panel-header"><h2><BarChart3 :size="19" /> Production Progress</h2><span class="manager-live-badge" :class="{ 'is-live': connection === 'live' }"><span class="manager-dot" />{{ connectionLabel }}</span></header>
           <div class="manager-production-content">
             <div class="manager-donut" :style="donutStyle(selectedProgress)" role="img" :aria-label="selectedProgress === null ? 'Job progress unavailable' : `Job progress ${selectedProgress}%`">
@@ -359,7 +353,7 @@ function donutStyle(percent: number | null) {
           </div>
         </section>
 
-        <section class="manager-panel manager-timeline-panel">
+        <section class="neu-surface manager-panel manager-timeline-panel">
           <header class="manager-panel-header"><h2><Clock3 :size="19" /> Job Timeline</h2><NuxtLink :to="selectedActionTo">View all <ArrowRight :size="15" /></NuxtLink></header>
           <ol v-if="selectedTimeline.length" class="manager-timeline-list">
             <li v-for="item in selectedTimeline" :key="item.key" class="manager-timeline-row"><span :class="['manager-timeline-dot', `state-${item.state}`]" /><div><b>{{ item.label }}</b><span>{{ item.stateLabel }}</span></div><time :datetime="item.at || undefined">{{ item.at ? timeLabel(item.at) : '—' }}</time></li>
@@ -367,7 +361,7 @@ function donutStyle(percent: number | null) {
           <p v-else class="manager-muted manager-padded">No timeline available.</p>
         </section>
 
-        <section class="manager-panel manager-connection-panel">
+        <section class="neu-surface manager-panel manager-connection-panel">
           <header class="manager-panel-header"><h2><Wifi :size="19" /> Connection Status</h2><span class="manager-live-badge" :class="{ 'is-live': connection === 'live' }"><span class="manager-dot" />{{ connectionLabel }}</span></header>
           <p class="manager-connection-description">{{ connectionDescription }}</p>
           <div class="manager-connection-status"><span :class="['manager-dot', { 'is-live': connection === 'live' }]" /><b>{{ connectionLabel }}</b></div>

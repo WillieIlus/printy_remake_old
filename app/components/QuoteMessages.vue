@@ -23,7 +23,7 @@ async function send(body: string, done: () => void, fail: () => void) {
 }
 </script>
 <template>
-  <section class="chat-shell chat-shell-job">
+  <section class="chat-shell chat-shell-job neu-surface neu-surface--shell">
     <h2 class="sr-only">Messages about this quote</h2>
     <ChatThread :chat="{ ...chat, topic: '' }" :busy="busy" :can-approve="canApprove" @send="send" @approve="emit('approve')" />
   </section>

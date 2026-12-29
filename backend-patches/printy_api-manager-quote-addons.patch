@@ -1,0 +1,41 @@
+diff --git a/api/dashboard_views.py b/api/dashboard_views.py
+index 9c5f5af..d4c717f 100644
+--- a/api/dashboard_views.py
++++ b/api/dashboard_views.py
+@@ -1043,6 +1043,8 @@ class BaseRoleDetailView(BaseDashboardHomeView):
+             "print_sides": _pick(overrides.get("print_sides"), nested.get("print_sides"), calculator_inputs.get("print_sides")),
+             "color_mode": _pick(overrides.get("color_mode"), nested.get("color_mode"), calculator_inputs.get("color_mode")),
+             "lamination": _pick(overrides.get("lamination"), nested.get("lamination"), calculator_inputs.get("lamination")),
++            "corner_rounding": _pick(overrides.get("corner_rounding"), nested.get("corner_rounding"), calculator_inputs.get("corner_rounding")),
++            "finishings": _pick(overrides.get("finishings"), nested.get("finishings"), calculator_inputs.get("finishings")),
+             "urgency_type": _pick(overrides.get("urgency_type"), nested.get("urgency_type"), calculator_inputs.get("urgency_type")),
+             "requested_paper_category": _pick(overrides.get("requested_paper_category"), nested.get("requested_paper_category"), calculator_inputs.get("requested_paper_category")),
+             "requested_gsm": _pick(overrides.get("requested_gsm"), nested.get("requested_gsm"), calculator_inputs.get("requested_gsm")),
+diff --git a/api/workflow_serializers.py b/api/workflow_serializers.py
+index 5b7b5d9..bbd82eb 100644
+--- a/api/workflow_serializers.py
++++ b/api/workflow_serializers.py
+@@ -824,6 +824,8 @@ class PartnerAssignedRequestShopOptionsSerializer(serializers.Serializer):
+     print_sides = PrintSidesField(required=False, allow_null=True)
+     color_mode = ColorModeField(required=False, allow_null=True)
+     lamination = serializers.CharField(required=False, allow_blank=True, allow_null=True)
++    corner_rounding = serializers.BooleanField(required=False, allow_null=True)
++    finishings = serializers.JSONField(required=False, allow_null=True)
+     urgency_type = serializers.ChoiceField(
+         choices=["standard", "same_day", "express", "after_hours", "emergency"],
+         required=False,
+diff --git a/services/production_matching.py b/services/production_matching.py
+index 22c6672..1d426de 100644
+--- a/services/production_matching.py
++++ b/services/production_matching.py
+@@ -246,6 +246,10 @@ def _explicit_finishing_requirements(payload: dict[str, Any]) -> list[str]:
+     lamination = normalize_finishing_slug(payload.get("lamination") or payload.get("cover_lamination"))
+     if lamination and not is_empty_finishing(lamination):
+         keys.append(lamination)
++    # Round corners added by the manager (Money card add-on): the boolean
++    # resolves through the same finishing family matcher as the calculator.
++    if payload.get("corner_rounding") and "corner-rounding" not in keys:
++        keys.append("corner-rounding")
+     # Brochures/booklets carry their structural finishing in ``binding_type``
+     # (saddle stitch, perfect bind, wire-o). Without it the binding was silently
+     # dropped and the shop priced a brochure as if it needed no binding at all.

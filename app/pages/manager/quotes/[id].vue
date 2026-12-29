@@ -40,7 +40,7 @@ const reload = () => Promise.all([detail.reload(), card.reload()])
 useQuoteNews(id, reload)
 
 async function findPrices() {
-  const result = await run(() => api(`dashboard/partner/quotes/${id}/shop-options/`, { method: 'POST', body: newQuantity.value }))
+  const result = await run(() => api(`dashboard/partner/quotes/${id}/shop-options/`, { method: 'POST', body: addonSpecs() }))
   if (!result) return
   prepared.value = null
   options.value = result.results || []
@@ -112,6 +112,24 @@ watch(selectedOption, (option) => {
 watch(shopId, () => resetBreakdownEdits())
 watch(quantity, () => { pricedBreakdown.value = null; resetBreakdownEdits() })
 
+// Optional finishing the client may not know to ask for. Adding it re-prices
+// through the backend engine (shop-options / preview-pricing specs), so the
+// line, its price and the prepared quote all come from the printer's rates.
+const addLamination = ref(false)
+const laminationType = ref<'matt-lamination' | 'gloss-lamination' | 'soft-touch-lamination'>('matt-lamination')
+const addRoundCorners = ref(false)
+const addonBusy = ref(false)
+const addonUnavailable = ref<string | null>(null)
+function addonSpecs(): Record<string, any> {
+  const specs: Record<string, any> = { ...newQuantity.value }
+  if (addLamination.value) specs.lamination = laminationType.value
+  if (addRoundCorners.value) {
+    specs.corner_rounding = true
+    specs.finishings = [{ slug: 'corner-rounding' }]
+  }
+  return specs
+}
+
 const backendBreakdown = ref<any>(null)
 const backendBreakdownFor = ref<string | null>(null)
 async function loadBackendBreakdown() {
@@ -122,11 +140,14 @@ async function loadBackendBreakdown() {
   // Before any price exists there is nothing truthful to show yet.
   if (!response.value?.id && !q.value.printer_payout && !q.value.production_cost && !prepared.value) return
   const shop = response.value?.shop ?? shopId.value
-  const key = `${quoteId}:${asked.value.quantity ?? ''}:${shop ?? ''}`
+  const key = `${quoteId}:${asked.value.quantity ?? ''}:${shop ?? ''}:${addLamination.value ? laminationType.value : ''}:${addRoundCorners.value ? 'corners' : ''}`
   if (backendBreakdownFor.value === key) return
   backendBreakdownFor.value = key
   try {
-    const body = shop ? { shop_id: shop } : {}
+    const specs = addonSpecs()
+    const body: Record<string, any> = {}
+    if (shop) body.shop_id = shop
+    if (Object.keys(specs).length) body.specs = specs
     const result = await api(`dashboard/manager/quote-requests/${id}/preview-pricing/`, { method: 'POST', body })
     backendBreakdown.value = result?.breakdown || result?.eligible_shops?.find((s: any) => s.cost_lines) || null
   } catch {
@@ -180,6 +201,74 @@ const moneyProduction = computed(() => {
   if (breakdownEdited.value) return breakdownTotal.value
   return q.value?.production_cost ?? prepared.value?.printer_total ?? (breakdownTotal.value || null)
 })
+// Before sending, the saved quote has no client total yet; the prepared
+// (backend-priced) quote does, so the Money card shows the same figures.
+const moneyClientTotal = computed(() => q.value?.client_total ?? prepared.value?.manager_total_to_client ?? prepared.value?.client_total ?? null)
+const moneyMargin = computed(() => q.value?.manager_margin ?? q.value?.gross_margin ?? prepared.value?.manager_payout ?? prepared.value?.markup_amount ?? null)
+const hasLaminationLine = computed(() => baseBreakdown.value.some(item => item.component === 'lamination'))
+const hasRoundCornersLine = computed(() => baseBreakdown.value.some(item => item.component === 'round_corners'))
+
+// Re-price with the optional finishing through shop-options, exactly like
+// Find production prices. On any failure the previous pricing is restored
+// untouched — an add-on is only ever shown at the backend's own price.
+async function refreshAddonPricing(): Promise<boolean> {
+  const shop = shopId.value ?? response.value?.shop ?? null
+  addonUnavailable.value = null
+  if (!shop) {
+    addonUnavailable.value = 'This finishing will be priced when you run Find production prices.'
+    return true
+  }
+  if (addonBusy.value) return false
+  const previous = { options: options.value, priced: pricedBreakdown.value, prepared: prepared.value }
+  addonBusy.value = true
+  try {
+    const result = await api(`dashboard/partner/quotes/${id}/shop-options/`, { method: 'POST', body: addonSpecs() })
+    const rows = result.results || []
+    const row = rows.find((o: any) => o.shop_id === shop)
+    const lines = productionBreakdownLines(row)
+    const missingAddons: string[] = []
+    if (addLamination.value && !lines.some(item => item.component === 'lamination')) missingAddons.push('lamination')
+    if (addRoundCorners.value && !lines.some(item => item.component === 'round_corners')) missingAddons.push('round corners')
+    if (!row || row.can_produce === false || missingAddons.length) {
+      options.value = previous.options
+      pricedBreakdown.value = previous.priced
+      prepared.value = previous.prepared
+      addonUnavailable.value = missingAddons.length
+        ? `This printer can't price ${missingAddons.join(' and ')} yet — price unchanged.`
+        : 'This printer cannot produce it with that finishing — price unchanged.'
+      return false
+    }
+    options.value = rows
+    missing.value = result.missing_fields || []
+    if (!shopId.value) shopId.value = shop
+    pricedBreakdown.value = { ...row }
+    prepared.value = null
+    resetBreakdownEdits()
+    return true
+  } catch {
+    options.value = previous.options
+    pricedBreakdown.value = previous.priced
+    prepared.value = previous.prepared
+    addonUnavailable.value = 'The printer could not be priced just now — price unchanged.'
+    return false
+  } finally {
+    addonBusy.value = false
+  }
+}
+async function onAddonToggle(kind: 'lamination' | 'corners', event: Event) {
+  const checked = (event.target as HTMLInputElement).checked
+  const prior = { lamination: addLamination.value, corners: addRoundCorners.value }
+  if (kind === 'lamination') addLamination.value = checked
+  else addRoundCorners.value = checked
+  if (!await refreshAddonPricing()) {
+    addLamination.value = prior.lamination
+    addRoundCorners.value = prior.corners
+  }
+}
+async function onLaminationTypeChange() {
+  if (!addLamination.value) return
+  if (!await refreshAddonPricing()) addonUnavailable.value = 'That lamination could not be priced — price unchanged.'
+}
 </script>
 <template>
   <AppShell>
@@ -282,6 +371,7 @@ const moneyProduction = computed(() => {
                       <p class="font-medium text-ink">{{ item.label }}<span v-if="item.sideLabel" class="ml-1 text-[11px] font-normal text-muted">({{ item.sideLabel }})</span></p>
                       <p v-if="item.detail" class="text-[11px] text-muted">{{ item.detail }}</p>
                       <p class="text-[11px] text-muted">{{ money(item.unitPrice) }} / {{ item.unitLabel }}</p>
+                      <p v-if="item.paperUnitPrice !== undefined && item.printingUnitPrice !== undefined" class="text-[11px] text-muted">Paper {{ money(item.paperUnitPrice) }} + Printing {{ money(item.printingUnitPrice) }}</p>
                     </div>
                     <div class="flex items-center gap-2">
                       <input
@@ -306,8 +396,54 @@ const moneyProduction = computed(() => {
                 <p v-if="breakdownEdited" class="mt-1.5 text-[11px] text-muted">Quantities adjusted above — the subtotal follows your numbers. Unit prices are the printer's from the backend pricing.</p>
               </div>
               <p v-else-if="q.printer_payout || q.production_cost" class="mt-3 text-xs text-muted">Production breakdown is available after Find production prices.</p>
+              <div v-if="breakdown.length || canPrice" class="mt-3 rounded-lg border border-line p-3 text-sm">
+                <p class="text-xs font-semibold uppercase tracking-wide text-muted">Add finishing</p>
+                <p class="mt-1 text-xs text-muted">The client may not know to ask — add it here and the printer's price updates.</p>
+                <div class="mt-2.5 space-y-2.5">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <label class="flex items-center gap-2 font-medium text-ink" :class="{ 'opacity-60': hasLaminationLine && !addLamination }">
+                      <input
+                        type="checkbox"
+                        class="accent-[#d64225]"
+                        :checked="addLamination || hasLaminationLine"
+                        :disabled="addonBusy || (hasLaminationLine && !addLamination)"
+                        @change="onAddonToggle('lamination', $event)"
+                      >
+                      Lamination
+                    </label>
+                    <select
+                      v-if="addLamination"
+                      v-model="laminationType"
+                      class="field h-8! w-36! px-2! py-0! text-xs"
+                      aria-label="Lamination type"
+                      :disabled="addonBusy"
+                      @change="onLaminationTypeChange"
+                    >
+                      <option value="matt-lamination">Matt</option>
+                      <option value="gloss-lamination">Gloss</option>
+                      <option value="soft-touch-lamination">Soft touch</option>
+                    </select>
+                    <span v-else-if="hasLaminationLine" class="text-[11px] text-muted">already in the price</span>
+                  </div>
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <label class="flex items-center gap-2 font-medium text-ink" :class="{ 'opacity-60': hasRoundCornersLine && !addRoundCorners }">
+                      <input
+                        type="checkbox"
+                        class="accent-[#d64225]"
+                        :checked="addRoundCorners || hasRoundCornersLine"
+                        :disabled="addonBusy || (hasRoundCornersLine && !addRoundCorners)"
+                        @change="onAddonToggle('corners', $event)"
+                      >
+                      Round corners
+                    </label>
+                    <span v-if="hasRoundCornersLine && !addRoundCorners" class="text-[11px] text-muted">already in the price</span>
+                    <span v-else-if="addonBusy" class="text-[11px] text-muted">Pricing…</span>
+                  </div>
+                </div>
+                <p v-if="addonUnavailable" class="mt-2 text-xs text-danger">{{ addonUnavailable }}</p>
+              </div>
               <dl class="role-display mt-3 space-y-1 rounded-lg p-3 text-sm">
-                <div class="flex justify-between"><dt class="text-muted">Client total</dt><dd class="font-bold text-ink">{{ money(q.client_total) }}</dd></div>
+                <div class="flex justify-between"><dt class="text-muted">Client total</dt><dd class="font-bold text-ink">{{ money(moneyClientTotal) }}</dd></div>
                 <div v-if="response?.speed?.label" class="flex justify-between gap-3"><dt class="text-muted">Speed</dt><dd class="text-right text-ink">{{ response.speed.label }}<span v-if="response.speed.turnaround_hours" class="block text-xs text-muted">about {{ response.speed.turnaround_hours }} working hours</span></dd></div>
                 <template v-if="q.printer_payout">
                   <div class="flex justify-between"><dt class="text-muted">Printer gets</dt><dd>{{ money(moneyPrinterGets) }}</dd></div>
@@ -316,7 +452,7 @@ const moneyProduction = computed(() => {
                 </template>
                 <template v-else>
                   <div class="flex justify-between"><dt class="text-muted">Production</dt><dd>{{ money(moneyProduction) }}</dd></div>
-                  <div class="flex justify-between"><dt class="text-muted">Your margin</dt><dd>{{ money(q.manager_margin ?? q.gross_margin) }}</dd></div>
+                  <div class="flex justify-between"><dt class="text-muted">Your margin</dt><dd>{{ money(moneyMargin) }}</dd></div>
                 </template>
               </dl>
               <NuxtLink v-if="q.managed_job" :to="`/manager/jobs/${q.managed_job.id}`" class="btn btn-primary mt-4 w-full">Open job</NuxtLink>

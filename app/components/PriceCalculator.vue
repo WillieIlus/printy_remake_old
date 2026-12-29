@@ -9,6 +9,7 @@ import type { QuoteArtwork, QuoteDraftState } from '~/utils/quoteDraft'
 import {
   defaultPaperWeightInputs, getPaperWeightRule, isCustomPaperWeight,
 } from '~/utils/paperWeight'
+import { buildSpeedRows, recommendedManagerId, reconcileManagerSpeed, shownManagers } from '~/utils/calculatorFlow'
 
 const route = useRoute()
 const auth = useAuth()
@@ -113,18 +114,43 @@ async function selectCustomPaperWeight() {
 }
 
 const speeds = computed<any[]>(() => (preview.value?.can_calculate && preview.value.speed_options) || [])
-const chosenSpeed = computed(() => speeds.value.find(o => o.key === speed.value) || speeds.value[0])
-const price = computed(() => chosenSpeed.value ? money(chosenSpeed.value.total, preview.value.currency)
-  : preview.value?.can_calculate ? preview.value.display_price_text || money(preview.value.total, preview.value.currency) : '')
-const speedNote = (o: any) => Number(o.surcharge_percent) ? `+${Number(o.surcharge_percent)}% on standard` : 'Standard turnaround'
-const ready = (o: any) => tiers.value[o?.key]?.managers?.[0]?.ready_label || ''
+const speedKeys = computed<string[]>(() => speeds.value.map(o => o.key))
+// Step 2 before Step 3: the manager shortlist comes from the first offered
+// tier (standard by default) and does not reshuffle when the speed changes.
+const shownInfo = computed(() => shownManagers(tiers.value, speedKeys.value))
+const shown = computed<any[]>(() => shownInfo.value.managers)
+const shownTierKey = computed(() => shownInfo.value.tierKey)
+const recommendedId = computed(() => recommendedManagerId(shown.value))
+const recommendedManager = computed<any>(() => shown.value.find(m => m.public_id === recommendedId.value) || null)
+const bigManager = computed<any[]>(() => (recommendedManager.value ? [recommendedManager.value] : []))
+const otherManagers = computed<any[]>(() => shown.value.filter(m => m.public_id !== recommendedId.value))
+const selectedManager = computed<any>(() => (managerId.value ? shown.value.find(m => m.public_id === managerId.value) || null : null))
+const managersAvailable = computed(() => shown.value.length > 0)
+// Step 3 options are priced for the selected manager when one is chosen;
+// with none chosen they stay the platform estimate until a manager is picked.
+const speedRows = computed(() => buildSpeedRows(speeds.value, tiers.value, managerId.value, preview.value?.currency))
+const chosenRow = computed(() => speedRows.value.find(r => r.key === speed.value && r.available) || speedRows.value.find(r => r.available) || null)
+// No speed options at all (preview unavailable for this combination) must
+// not block submission — the request still goes in for manual pricing.
+const speedValid = computed(() => !speeds.value.length || Boolean(chosenRow.value && speedRows.value.some(r => r.key === speed.value && r.available)))
+const ctaDisabled = computed(() => busy.value || !productKey.value || pricing.value || !speedValid.value || (managersAvailable.value && !managerId.value))
+const ctaHint = computed(() => (managersAvailable.value && !managerId.value ? 'Choose a manager above to continue.' : ''))
+const price = computed(() => (chosenRow.value?.total != null && chosenRow.value.total !== ''
+  ? money(chosenRow.value.total, chosenRow.value.currency)
+  : preview.value?.can_calculate ? preview.value.display_price_text || money(preview.value.total, preview.value.currency) : ''))
 const artworkUrl = computed(() => artwork.value?.artwork_token
   ? fileUrl(`/api/calculator/artwork-upload/${encodeURIComponent(artwork.value.artwork_token)}/preview/`)
   : '')
 
-const shown = computed<any[]>(() => (tiers.value[chosenSpeed.value?.key || 'standard']?.managers || []).slice(0, 3))
-// A choice that cannot meet the newly picked speed is dropped rather than sent silently.
-watch(shown, (list) => { if (list.length && !list.some(m => m.public_id === managerId.value)) managerId.value = null })
+// One authoritative selection: if a tiers refresh drops the chosen manager
+// everywhere, clear it; if they no longer offer the chosen speed, fall back
+// to the manager's default offered speed. A previous manager's price is
+// never silently retained.
+watch([tiers, managerId, speedKeys], () => {
+  const next = reconcileManagerSpeed({ tiers: tiers.value, speedKeys: speedKeys.value, managerId: managerId.value, speed: speed.value })
+  if (next.managerId !== managerId.value) managerId.value = next.managerId
+  if (next.speed !== speed.value) speed.value = next.speed
+})
 const initials = (name: string) => name.split(/\s+/).map(w => w[0]).join('').slice(0, 2).toUpperCase()
 const firstName = (name: string) => name.split(/\s+/)[0]
 const record = (m: any) => [m.on_time_pct != null ? `${Math.round(m.on_time_pct)}% on time` : '', m.completed_jobs ? `${m.completed_jobs} job${m.completed_jobs === 1 ? '' : 's'}` : 'New on Printy'].filter(Boolean).join(' · ')
@@ -446,6 +472,8 @@ function onGuestSent(result: any) {
 async function submit() {
   if (completed.value || busy.value) return
   if (!(Number(inputs.quantity) > 0)) return toast.show('Enter a quantity.', 'error')
+  if (shown.value.length && !managerId.value) return toast.show('Choose a manager to continue.', 'error')
+  if (managerId.value && speedRows.value.length && !speedRows.value.some(r => r.key === speed.value && r.available)) return toast.show('Pick a speed this manager offers.', 'error')
   // Do not let a debounced draft save race the intake submission.
   clearTimeout(saveTimer)
   if (!auth.user.value) {
@@ -508,8 +536,7 @@ async function submit() {
 
     <DataState v-else :loading="config.loading.value" :error="config.error.value" :empty="!products.length" empty-text="No printing services are available right now." @retry="config.reload">
       <form @submit.prevent="submit" @input="markUserChange" @change="markUserChange" @click="markUserChange">
-        <div class="calc-grid">
-          <section class="console-card" aria-labelledby="job-details-title">
+        <section class="console-card" aria-labelledby="job-details-title">
             <div class="console-lip">
               <div><p class="eyebrow" style="margin-bottom: 4px">Job details</p><h2 id="job-details-title">Build your print job</h2></div>
               <span class="corner-ribbon">Estimate</span>
@@ -590,48 +617,19 @@ async function submit() {
             </div>
           </section>
 
-          <aside class="estimate-column">
-            <section class="price-panel" aria-label="Estimated buyer price" aria-live="polite">
-              <div class="price-top"><p class="price-top-label">Estimated buyer price</p></div>
-              <span class="corner-ribbon">Live</span>
-              <p class="price-value">{{ pricing ? '…' : price || '—' }}</p>
-              <p v-if="previewError" class="price-sub">{{ previewError }}</p>
-              <p v-else-if="chosenSpeed" class="price-sub">{{ words(chosenSpeed.key) }} speed<template v-if="ready(chosenSpeed)"> · {{ ready(chosenSpeed) }}</template></p>
-              <p v-else-if="!pricing && preview && !price" class="price-sub">No instant estimate for this combination. A manager will price it.</p>
-              <p class="price-note">Your manager confirms the final price. No payment now.</p>
-            </section>
 
-            <section v-if="speeds.length" class="speed-section" aria-labelledby="speed-heading">
-              <h3 id="speed-heading">Same job. <span>Pick how fast.</span></h3>
-              <div class="speed-grid" role="group" aria-labelledby="speed-heading">
-                <button v-for="o in speeds" :key="o.key" type="button" class="speed-card" :class="{ 'is-selected': chosenSpeed?.key === o.key }" :aria-pressed="chosenSpeed?.key === o.key" @click="speed = o.key">
-                  <span class="corner-tab">Selected</span>
-                  <span class="speed-label">Speed <strong>{{ words(o.key) }}</strong></span>
-                  <span class="speed-price">{{ money(o.total, preview.currency) }}</span>
-                  <span v-if="ready(o)" class="speed-ready">{{ ready(o) }}</span>
-                  <span class="speed-note">Estimated · {{ speedNote(o) }}</span>
-                </button>
-              </div>
-              <p class="micro">Price and date are locked once you accept and pay. Estimates can move if you change the artwork or job.</p>
-            </section>
-
-            <button class="btn primary cta" :disabled="busy || !productKey">{{ busy ? 'Sending…' : auth.user.value ? 'Continue with this price' : 'Request this quote' }} <ArrowRight :size="15" /></button>
-            <p class="micro center">You only pay after you accept the quote</p>
-            <GuestQuoteByPhone v-if="guestPanelOpen && !auth.user.value" :session-key="sessionKey" :prepare="prepareGuestDraft" @sent="onGuestSent" />
-          </aside>
-        </div>
 
         <section v-if="shown.length" class="managers" aria-labelledby="managers-heading">
           <div class="managers-head">
             <div>
               <p class="eyebrow">Verified managers</p>
               <h2 id="managers-heading">Managers who can handle this job</h2>
-              <p class="calc-sub" style="margin-top: 6px">Based on your spec and speed. The orange corner tab marks the recommended manager.</p>
+              <p class="calc-sub" style="margin-top: 6px">Based on your spec. Pick who runs your job — the orange corner tab marks our recommendation.</p>
             </div>
             <span class="head-chip"><span class="pulse-dot" />Live availability</span>
           </div>
-          <div class="manager-grid" :class="{ solo: shown.length === 1 }">
-            <article v-for="m in shown.slice(0, 1)" :key="m.public_id" class="manager-card big" :class="{ 'is-chosen': managerId === m.public_id }">
+          <div class="manager-grid" :class="{ solo: shown.length === 1, 'has-chosen': Boolean(managerId) }">
+            <article v-for="m in bigManager" :key="m.public_id" class="manager-card big" :class="{ 'is-chosen': managerId === m.public_id }" @click="pick(m.public_id)">
               <span class="corner-ribbon">Recommended</span>
               <span v-if="managerId === m.public_id" class="your-stamp">Your manager</span>
               <div class="manager-top">
@@ -647,7 +645,7 @@ async function submit() {
               </div>
               <div class="manager-divider">
                 <div>
-                  <p class="eyebrow" style="margin-bottom: 3px">{{ words(chosenSpeed?.key || 'standard') }} speed</p>
+                  <p class="eyebrow" style="margin-bottom: 3px">{{ words(shownTierKey || 'standard') }} speed</p>
                   <p v-if="m.ready_label" class="manager-ready">{{ m.ready_label }}</p>
                 </div>
                 <div v-if="m.price" style="text-align: right">
@@ -656,12 +654,13 @@ async function submit() {
                 </div>
               </div>
               <div class="manager-actions">
-                <button type="button" class="btn primary" :aria-pressed="managerId === m.public_id" @click="pick(m.public_id)"><Check :size="16" />{{ managerId === m.public_id ? `${firstName(m.display_name)} chosen` : `Choose ${firstName(m.display_name)}` }}</button>
+                <button type="button" class="btn" :class="managerId === m.public_id ? 'primary' : 'outline'" :aria-pressed="managerId === m.public_id"><Check v-if="managerId === m.public_id" :size="16" />{{ managerId === m.public_id ? `${firstName(m.display_name)} selected` : `Choose ${firstName(m.display_name)}` }}</button>
               </div>
             </article>
 
-            <div v-if="shown.length > 1" class="smalls" :class="{ one: shown.length === 2 }">
-              <article v-for="m in shown.slice(1)" :key="m.public_id" class="manager-card small" :class="{ 'is-chosen': managerId === m.public_id }">
+            <div v-if="otherManagers.length" class="smalls" :class="{ one: otherManagers.length === 1 }">
+              <article v-for="m in otherManagers" :key="m.public_id" class="manager-card small" :class="{ 'is-chosen': managerId === m.public_id }" @click="pick(m.public_id)">
+                <span v-if="managerId === m.public_id" class="your-stamp">Your manager</span>
                 <div class="manager-top">
                   <span class="avatar"><PreviewableImage v-if="m.photo_url" class="h-full w-full" :src="m.photo_url" :name="m.display_name" force-image image-class="h-full w-full rounded-full object-cover"><template #fallback>{{ initials(m.display_name) }}</template></PreviewableImage><template v-else>{{ initials(m.display_name) }}</template></span>
                   <div class="who">
@@ -682,12 +681,46 @@ async function submit() {
                     <p class="manager-note">Estimated buyer price</p>
                   </div>
                 </div>
-                <div class="manager-actions"><button type="button" class="btn outline" :aria-pressed="managerId === m.public_id" @click="pick(m.public_id)">{{ managerId === m.public_id ? `${firstName(m.display_name)} chosen` : `Choose ${firstName(m.display_name)}` }}</button></div>
+                <div class="manager-actions"><button type="button" class="btn" :class="managerId === m.public_id ? 'primary' : 'outline'" :aria-pressed="managerId === m.public_id"><Check v-if="managerId === m.public_id" :size="14" />{{ managerId === m.public_id ? `${firstName(m.display_name)} selected` : `Choose ${firstName(m.display_name)}` }}</button></div>
               </article>
             </div>
           </div>
           <p class="footnote"><Check :size="16" />Not a marketplace. Your manager runs production for you.</p>
         </section>
+
+        <div class="calc-grid calc-finish">
+          <section v-if="speedRows.length" class="speed-section" aria-labelledby="speed-heading">
+            <h3 id="speed-heading">Choose your <span>turnaround</span></h3>
+            <p v-if="managersAvailable && !managerId" class="micro" style="margin-top: 6px">Select a manager above to see speeds priced for them.</p>
+            <p v-else-if="selectedManager" class="micro" style="margin-top: 6px">Priced for {{ selectedManager.display_name }}.</p>
+            <p v-else-if="managerId" class="micro" style="margin-top: 6px">Priced for your selected manager.</p>
+            <div class="speed-grid" role="group" aria-labelledby="speed-heading">
+              <button v-for="row in speedRows" :key="row.key" type="button" class="speed-card" :class="{ 'is-selected': row.available && speed === row.key, 'is-unavailable': !row.available }" :aria-pressed="row.available && speed === row.key" :disabled="!row.available" @click="speed = row.key">
+                <span class="corner-tab">Selected</span>
+                <span class="speed-label">Speed <strong>{{ row.label }}</strong></span>
+                <span class="speed-price">{{ row.total != null ? money(row.total, row.currency) : '—' }}</span>
+                <span v-if="row.available && row.readyLabel" class="speed-ready">{{ row.readyLabel }}</span>
+                <span class="speed-note">{{ row.available ? `Estimated · ${row.note}` : `Not offered${selectedManager ? ` by ${firstName(selectedManager.display_name)}` : ''}` }}</span>
+              </button>
+            </div>
+            <p class="micro">Price and date are locked once you accept and pay. Estimates can move if you change the artwork or job.</p>
+          </section>
+          <aside class="estimate-column">
+            <section class="price-panel" aria-label="Estimated buyer price" aria-live="polite">
+              <div class="price-top"><p class="price-top-label">Estimated buyer price</p></div>
+              <span class="corner-ribbon">Live</span>
+              <p class="price-value">{{ pricing ? '…' : price || '—' }}</p>
+              <p v-if="previewError" class="price-sub">{{ previewError }}</p>
+              <p v-else-if="chosenRow" class="price-sub"><template v-if="selectedManager">{{ firstName(selectedManager.display_name) }} · </template>{{ words(chosenRow.key) }} speed<template v-if="chosenRow.readyLabel"> · {{ chosenRow.readyLabel }}</template></p>
+              <p v-else-if="!pricing && preview && !price" class="price-sub">No instant estimate for this combination. A manager will price it.</p>
+              <p class="price-note">Your manager confirms the final price. No payment now.</p>
+            </section>
+            <button class="btn primary cta" :disabled="ctaDisabled">{{ busy ? 'Sending…' : 'Continue with this price' }} <ArrowRight :size="15" /></button>
+            <p v-if="ctaHint" class="micro center">{{ ctaHint }}</p>
+            <p v-else class="micro center">You only pay after you accept the quote</p>
+            <GuestQuoteByPhone v-if="guestPanelOpen && !auth.user.value" :session-key="sessionKey" :prepare="prepareGuestDraft" @sent="onGuestSent" />
+          </aside>
+        </div>
       </form>
     </DataState>
   </div>

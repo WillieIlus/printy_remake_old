@@ -96,6 +96,15 @@ describe('stage badges', () => {
     expect(jobStage({ ticket: { stages }, handover_code: 'K7M2QP' }).label).toBe('On its way')
     expect(jobStage({ ticket: { stages: stages.map(s => ({ ...s, state: 'done' })) }, handover_code: 'K7M2QP' }).label).toBe('Completed')
   })
+  it('folds legacy finishing/qc stages into the Production badge', () => {
+    const legacy = [
+      { key: 'production', label: 'Production', state: 'done' },
+      { key: 'finishing', label: 'Finishing', state: 'current' },
+      { key: 'qc', label: 'Quality check', state: 'upcoming' },
+    ]
+    expect(jobStage({ ticket: { stages: legacy } })).toEqual({ status: 'production', label: 'Production' })
+    expect(jobStage({ current_stage_key: 'qc', current_stage: 'Quality check' })).toEqual({ status: 'production', label: 'Production' })
+  })
   it('takes dispatch from the job, because the assignment stays ready', () => {
     expect(printerStage({ status: 'ready', managed_job_status: 'delivered' }).label).toBe('Dispatched')
     expect(printerStage({ status: 'ready', production_stage_label: 'Ready' }).label).toBe('Ready')

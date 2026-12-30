@@ -1,3 +1,5 @@
+import { foldCustomerStages } from './managerDashboard'
+
 export function money(value: unknown, currency = 'KES') {
   if (value === null || value === undefined || value === '') return '—'
   const n = Number(value)
@@ -173,16 +175,20 @@ export function initials(name?: string | null) {
 }
 
 /**
- * The stage badge of a buyer's job, from the same seven stages the progress bar shows.
+ * The stage badge of a buyer's job, from the same five customer stages the progress bar shows.
  * The backend's own label lags behind it: "Artwork check" while the job is in production.
  */
 export function jobStage(job: any): { status: string; label: string } {
   if (['cancelled', 'disputed'].includes(job?.current_stage_key)) return { status: job.current_stage_key, label: job.current_stage }
-  const stages: any[] = job?.ticket?.stages || []
+  // Legacy seven-step payloads fold finishing/QC into Production; the badge
+  // only ever names one of the five customer stages.
+  const stages: any[] = foldCustomerStages(job?.ticket?.stages || [])
   if (stages.length && stages.every(s => s.state === 'done')) return { status: 'completed', label: 'Completed' }
   if (job?.handover_code) return { status: 'dispatched', label: 'On its way' }
   const now = stages.find(s => s.state === 'current')
-  return now ? { status: now.key, label: now.label } : { status: job?.current_stage_key, label: job?.current_stage }
+  if (now) return { status: now.key, label: now.label }
+  const fallbackKey = (job?.current_stage_key === 'finishing' || job?.current_stage_key === 'qc') ? 'production' : job?.current_stage_key
+  return { status: fallbackKey, label: fallbackKey === 'production' && job?.current_stage_key !== 'production' ? 'Production' : job?.current_stage }
 }
 
 /** The printer has finished and the manager still has to approve the work. */

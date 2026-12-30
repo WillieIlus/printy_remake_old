@@ -1,5 +1,6 @@
 import {
   dueAt,
+  foldCustomerStages,
   finiteNumber,
   formatClock,
   formatCompactDuration,
@@ -79,9 +80,11 @@ export function trackerStageState(stage: Partial<TrackerStage> | null | undefine
 }
 
 export function normalizeTrackerStages(stages: TrackerStage[] | null | undefined): TrackerStage[] {
-  return (Array.isArray(stages) ? stages : [])
-    .filter((stage) => Boolean(stage && typeof stage === 'object'))
-    .map((stage) => ({
+  // Customer rail: exactly five stages. Internal finishing/QC workflow steps
+  // fold into Production (kept as overlays); server ticket stages already
+  // arrive as the five and pass through in canonical order.
+  return foldCustomerStages(Array.isArray(stages) ? stages : [])
+    .map((stage: TrackerStage) => ({
       ...stage,
       state: trackerStageState(stage),
     }))
@@ -97,7 +100,8 @@ export function stageSummary(
   currentKey = '',
 ): StageSummary {
   const stages = normalizeTrackerStages(input)
-  const key = currentKey || ticket?.current_stage_key || ''
+  const rawKey = currentKey || ticket?.current_stage_key || ''
+  const key = rawKey === 'finishing' || rawKey === 'qc' ? 'production' : rawKey
   let currentIndex = stages.findIndex((stage) => stage.state === 'current' || stage.state === 'overdue')
   if (currentIndex < 0 && key) {
     currentIndex = stages.findIndex((stage) => stage.key === key && stage.state !== 'done')

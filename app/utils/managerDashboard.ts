@@ -1,4 +1,88 @@
-export const MANAGER_SIX_STAGES = ['quote', 'artwork', 'payment', 'production', 'qc', 'delivery'] as const
+/** The five customer-facing Job Ticket stages, in order. Finishing and QC are
+ * internal Production steps (see productionSteps), never customer stages. */
+export const CUSTOMER_STAGE_KEYS = ['quote', 'payment', 'artwork', 'production', 'delivery'] as const
+
+const INTERNAL_STAGE_ALIASES: Record<string, string> = { finishing: 'production', qc: 'production' }
+
+function stageTimeValue(stage: any, ...fields: string[]): string | null {
+  for (const field of fields) {
+    const value = stage?.[field]
+    if (value) return String(value)
+  }
+  return null
+}
+
+function mergedCustomerState(states: string[]): string {
+  if (states.length && states.every((state) => state === 'done')) return 'done'
+  if (states.some((state) => state === 'current' || state === 'overdue')) return 'current'
+  if (states.some((state) => state === 'done')) return 'current'
+  return 'upcoming'
+}
+
+/**
+ * Fold internal seven-step workflow stages onto the five customer stages:
+ * finishing and QC roll into Production (kept as overlays on the merged
+ * stage), order becomes quote/payment/artwork/production/delivery, and
+ * evidence wins over position. Server ticket stages (already five) pass
+ * through in canonical order; unrecognised stages keep their relative order
+ * after the customer five.
+ */
+export function foldCustomerStages(stages: any[] | null | undefined): any[] {
+  const list = (Array.isArray(stages) ? stages : []).filter((stage) => stage && typeof stage === 'object')
+  const groups = new Map<string, any[]>()
+  const unknown: any[] = []
+  for (const stage of list) {
+    const key = String(stage.key || '')
+    const customerKey = INTERNAL_STAGE_ALIASES[key] || key
+    if ((CUSTOMER_STAGE_KEYS as readonly string[]).includes(customerKey)) {
+      const group = groups.get(customerKey) ?? []
+      group.push(stage)
+      groups.set(customerKey, group)
+    } else {
+      unknown.push(stage)
+    }
+  }
+  const folded = CUSTOMER_STAGE_KEYS.map((key) => {
+    const members = groups.get(key) ?? []
+    if (!members.length) return null
+    if (members.length === 1 && String(members[0].key) === key) return members[0]
+
+    const state = mergedCustomerState(members.map((member) => stageState(member?.state || member?.status)))
+    const enteredValues = members.map((member) => stageTimeValue(member, 'entered_at', 'started_at')).filter(Boolean) as string[]
+    const exitedValues = members.map((member) => stageTimeValue(member, 'exited_at', 'completed_at')).filter(Boolean) as string[]
+    const durations = members.map((member) => finiteNumber(member?.duration_seconds))
+    const merged: any = {
+      ...members[0],
+      key,
+      label: key === 'production' ? 'Production' : members[0].label,
+      state,
+    }
+    if (enteredValues.length) {
+      merged.entered_at = [...enteredValues].sort()[0]
+      merged.started_at = merged.entered_at
+    }
+    if (exitedValues.length) {
+      const last = [...exitedValues].sort().pop()
+      merged.exited_at = last
+      merged.completed_at = last
+    }
+    if (durations.every((duration) => duration !== null)) {
+      merged.duration_seconds = durations.reduce<number>((sum, duration) => sum + (duration || 0), 0)
+    } else {
+      delete merged.duration_seconds
+    }
+    const overlays: Record<string, any> = {}
+    for (const member of members) {
+      const memberKey = String(member.key || '')
+      if (memberKey !== key) {
+        overlays[memberKey] = { ...member, state: stageState(member?.state || member?.status) }
+      }
+    }
+    if (Object.keys(overlays).length) merged.overlays = overlays
+    return merged
+  }).filter(Boolean)
+  return [...folded, ...unknown]
+}
 
 export function finiteNumber(value: unknown): number | null {
   if (value === null || value === undefined || value === '') return null
@@ -26,16 +110,17 @@ export function stateLabel(value: unknown): string {
 
 export function stagesFor(job: any): any[] {
   const stages = job?.ticket?.stages || job?.workflow?.stages
-  return Array.isArray(stages) ? stages : []
+  return foldCustomerStages(Array.isArray(stages) ? stages : [])
 }
 
 /**
- * The reference rail has six stages and omits Finishing. Finishing is retained
- * in productionSteps(), so this presentation mapping does not drop that state.
+ * The customer reference rail: the five Job Ticket stages. Finishing and QC
+ * roll into Production — they are retained in productionSteps() and as
+ * Production overlays, so this presentation mapping does not drop that state.
  */
 export function managerStages(job: any): any[] {
   return stagesFor(job)
-    .filter((stage) => MANAGER_SIX_STAGES.includes(stage?.key))
+    .filter((stage) => (CUSTOMER_STAGE_KEYS as readonly string[]).includes(stage?.key))
     .map((stage) => ({ ...stage, state: stageState(stage?.state || stage?.status) }))
 }
 
@@ -319,9 +404,17 @@ export function productFor(row: any, quote: any, detail: any): string {
 }
 
 export function jobCode(row: any, detail: any, card: any): string {
-  const value = row?.code || row?.reference || row?.job_reference
-    || detail?.job?.code || detail?.job?.reference || card?.code
-  return value ? String(value) : '—'
+  const candidates = [
+    row?.ticket_reference, row?.code, row?.reference, row?.job_reference,
+    detail?.job?.ticket_reference, detail?.job?.code, detail?.job?.reference,
+    card?.ticket_reference, card?.code,
+  ].map((value) => value ? String(value) : '').filter(Boolean)
+  // Canonical Job Ticket reference (JT-) first; a legacy QR- alias still
+  // resolves when that is all a payload carries.
+  const value = candidates.find((code) => /^JT-/i.test(code))
+    || candidates.find((code) => /^QR-/i.test(code))
+    || candidates[0]
+  return value || '—'
 }
 
 export function dueAt(...jobs: any[]): string | null {
@@ -501,21 +594,52 @@ function displayStage(job: any, stage: any, rail = false): any {
   }
 }
 
+function stageOverlay(job: any, stage: any, key: string): any {
+  // Overlays arrive either on the folded Production stage (legacy seven-step
+  // payloads folded client-side) or at ticket level (server-collapsed five
+  // customer stages, ticket.overlays). Accept dict or list shapes.
+  const sources = [stage?.overlays, job?.ticket?.overlays, job?.workflow?.overlays, job?.overlays]
+  for (const source of sources) {
+    if (!source) continue
+    const overlay = Array.isArray(source)
+      ? source.find((entry) => entry?.key === key)
+      : source[key]
+    if (overlay) return overlay
+  }
+  return null
+}
+
 export function timelineItems(job: any): any[] {
-  // This is the reference's four-event timeline. Finishing remains in the
-  // separate Production Progress panel rather than being discarded globally.
-  return stagesFor(job)
-    .filter((stage) => ['payment', 'production', 'qc', 'delivery'].includes(stage?.key))
-    .map((stage) => ({
-      ...displayStage(job, stage),
-      at: stage?.completed_at || stage?.exited_at || stage?.entered_at || stage?.started_at || null,
-    }))
+  // This is the reference's four-event timeline: payment, production, QC,
+  // delivery. QC is now a Production overlay (never a customer stage);
+  // Finishing remains in the separate Production Progress panel rather than
+  // being discarded globally.
+  const expanded: any[] = []
+  for (const stage of stagesFor(job)) {
+    if (!['payment', 'production', 'delivery'].includes(stage?.key)) continue
+    expanded.push(stage)
+    if (stage?.key === 'production') {
+      const qc = stageOverlay(job, stage, 'qc')
+      if (qc) expanded.push(qc)
+    }
+  }
+  return expanded.map((stage) => ({
+    ...displayStage(job, stage),
+    at: stage?.completed_at || stage?.exited_at || stage?.entered_at || stage?.started_at || null,
+  }))
 }
 
 export function productionSteps(job: any): any[] {
-  return stagesFor(job)
-    .filter((stage) => ['production', 'finishing', 'qc'].includes(stage?.key))
-    .map((stage) => displayStage(job, stage))
+  // Internal Production detail for manager/printer panels: the customer
+  // Production stage plus its finishing/QC overlays, in workflow order.
+  const production = stagesFor(job).find((stage) => stage?.key === 'production')
+  if (!production) return []
+  const steps = [production]
+  for (const key of ['finishing', 'qc']) {
+    const overlay = stageOverlay(job, production, key)
+    if (overlay) steps.push(overlay)
+  }
+  return steps.map((stage) => displayStage(job, stage))
 }
 
 export function jobStatus(row: any): { label: string; tone: string } {

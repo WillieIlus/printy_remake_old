@@ -67,6 +67,7 @@ const spec = computed(() => Object.entries(a.value?.canonical?.spec_summary || {
 </script>
 <template>
   <AppShell>
+    <LegacyTicketLink :key="id" kind="printer-job" :id="id" />
     <DataState :loading="assignment.loading.value" :error="assignment.error.value" :empty="!a" empty-text="This job is not assigned to your shop." @retry="assignment.reload">
       <template v-if="a">
         <PageHeader back="/printer/jobs" :kicker="a.quote_request_reference" :title="[productName(a.canonical?.spec_summary?.product_type) || 'Print job', a.canonical?.quantity && `${a.canonical.quantity} units`].filter(Boolean).join(' · ')" :subtitle="`${a.shop_name} · ${a.assignment_reference}`"><StatusBadge v-bind="printerStage(a)" /></PageHeader>

@@ -304,3 +304,101 @@ export function ticketTimeline(payload: any, role: JobTicketRole = 'buyer', orde
   merged.sort((a, b) => String(a?.at || a?.created_at || '').localeCompare(String(b?.at || b?.created_at || '')))
   return order === 'desc' ? merged.reverse() : merged
 }
+
+/**
+ * Action codes each role's ticket page may request from `managed-jobs/<id>/actions/next/`.
+ * This is a UI guard only: the backend re-checks authority and every transition.
+ */
+const ROLE_ACTION_CODES: Partial<Record<JobTicketRole, readonly string[]>> = {
+  buyer: ['confirm_delivery', 'approve_artwork'],
+  manager: ['pass_qc'],
+  printer: ['accept_job', 'start_printing', 'advance_production'],
+}
+
+/**
+ * Codes that record physical dispatch or delivery. Never offered from a ticket:
+ * dispatch is not delivery, and the existing `mark_dispatched` path marks the job
+ * DELIVERED and issues the buyer's receipt code (see docs/job-ticket-phase0-audit.md §9).
+ */
+export const TICKET_BLOCKED_ACTION_CODES: readonly string[] = ['mark_dispatched', 'coordinate_delivery', 'dispatch_job', 'reassign_job']
+
+/** True only when the server says this viewer owns the current action and the role may request it. */
+export function ticketActionAllowed(role: JobTicketRole, code: string, isMine: boolean): boolean {
+  if (!isMine || !code || code === 'none') return false
+  if (TICKET_BLOCKED_ACTION_CODES.includes(code)) return false
+  return ROLE_ACTION_CODES[role]?.includes(code) ?? false
+}
+
+export type TicketListFilter = 'all' | 'attention' | 'progress' | 'completed'
+
+export const TICKET_LIST_FILTERS: readonly { key: TicketListFilter; label: string }[] = [
+  { key: 'all', label: 'All' },
+  { key: 'attention', label: 'Needs my attention' },
+  { key: 'progress', label: 'In progress' },
+  { key: 'completed', label: 'Completed' },
+]
+
+/** View filter only: never persisted and never a stage. */
+export function ticketMatchesFilter(filter: TicketListFilter, flags: { needsAction: boolean; completed: boolean }): boolean {
+  if (filter === 'attention') return flags.needsAction && !flags.completed
+  if (filter === 'progress') return !flags.completed
+  if (filter === 'completed') return flags.completed
+  return true
+}
+
+/** Canonical ticket path for a list row, or '' when the row carries no ticket reference (falls back to the legacy route). */
+export function ticketRouteFor(role: string, row: any): string {
+  const candidates = [row?.ticket_reference, row?.quote_request_reference, row?.request_reference, row?.code, row?.reference]
+  const reference = candidates.map(value => String(value || '').trim()).find(value => isTicketReference(value))
+  if (!reference) return ''
+  const safeRole = ['buyer', 'manager', 'printer'].includes(role) ? role : 'buyer'
+  return `/${safeRole}/tickets/${encodeURIComponent(reference)}`
+}
+
+/**
+ * Buyer ticket list: one entry per ticket. A job row and its quote row share a
+ * reference, so the job (richer, with ticket stages) wins and the quote is kept
+ * only when no job exists yet. Rows without any ticket reference are dropped.
+ */
+export function mergeTicketRows(jobs: any[], quotes: any[]): any[] {
+  const byReference = new Map<string, any>()
+  const reference = (row: any) => [row?.ticket_reference, row?.quote_request_reference, row?.request_reference, row?.code]
+    .map(value => String(value || '').trim()).find(value => isTicketReference(value)) || ''
+  for (const row of [...jobs, ...quotes]) {
+    const key = reference(row)
+    if (!key) continue
+    if (!byReference.has(key)) byReference.set(key, row)
+  }
+  return [...byReference.values()]
+}
+
+/** Which legacy page a retired route belongs to, for resolving it to its ticket. */
+export type LegacyTicketKind = 'buyer-job' | 'buyer-quote' | 'manager-job' | 'printer-job'
+
+export function legacyTicketKind(path: string): LegacyTicketKind | null {
+  if (/^\/buyer\/jobs\/\d+\/?$/.test(path)) return 'buyer-job'
+  if (/^\/buyer\/quotes\/\d+\/?$/.test(path)) return 'buyer-quote'
+  if (/^\/manager\/jobs\/\d+\/?$/.test(path)) return 'manager-job'
+  if (/^\/printer\/jobs\/\d+\/?$/.test(path)) return 'printer-job'
+  return null
+}
+
+/** Endpoint that carries the ticket reference for a legacy page, and how to read it from the response. */
+export function legacyTicketSource(kind: LegacyTicketKind, id: number): { endpoint: string; role: 'buyer' | 'manager' | 'printer'; pick: (data: any) => any } {
+  switch (kind) {
+    case 'buyer-job':
+      return { endpoint: `dashboard/client/tracked-jobs/${id}/`, role: 'buyer', pick: data => data?.job ?? data }
+    case 'buyer-quote':
+      return { endpoint: `dashboard/client/quotes/${id}/`, role: 'buyer', pick: data => data?.quote ?? data }
+    case 'manager-job':
+      return { endpoint: `managed-jobs/${id}/card/`, role: 'manager', pick: data => data?.jobs?.[0] }
+    case 'printer-job':
+      return { endpoint: `managed-jobs/${id}/card/`, role: 'printer', pick: data => data?.jobs?.[0] }
+  }
+}
+
+/** The ticket reference a legacy payload points at, or '' (the legacy page then stays in use). */
+export function legacyTicketReference(payload: any): string {
+  return [ticketReference(payload), payload?.quote_request_reference, payload?.request_reference, payload?.code]
+    .map(value => String(value || '').trim()).find(value => isTicketReference(value)) || ''
+}

@@ -82,6 +82,7 @@ async function withManager() {
 </script>
 <template>
   <AppShell>
+    <LegacyTicketLink :key="id" kind="buyer-quote" :id="id" />
     <DataState :loading="quote.loading.value" :error="quote.error.value" @retry="reload">
       <template v-if="q">
         <PageHeader back="/buyer/quotes" :kicker="q.code" :title="q.spec_summary?.[0]?.title || 'Print request'"><StatusBadge v-bind="quoteStatus(q)" /></PageHeader>

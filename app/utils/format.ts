@@ -93,6 +93,8 @@ export function appRoute(url?: string | null): string {
   const u = new URL(url, 'http://app.local')
   const p = u.pathname.replace(/\/$/, '')
   let m: RegExpMatchArray | null
+  // Canonical Job Ticket deep links keep the reference (JT- or legacy QR-) and the role.
+  if ((m = p.match(/^\/app\/(buyer|manager|printer)\/tickets\/((?:JT|QR)-[^/]+)$/i))) return `/${m[1]}/tickets/${encodeURIComponent(m[2] ?? "")}`
   // Buyer "orders" links carry a request id when marked ?type=request, otherwise a job id.
   if ((m = p.match(/^\/app\/buyer\/orders\/(\d+)/))) return u.searchParams.get('type') === 'request' ? `/buyer/quotes/${m[1]}` : `/buyer/jobs/${m[1]}`
   if ((m = p.match(/^\/app\/buyer\/jobs\/(\d+)/))) return `/buyer/jobs/${m[1]}`

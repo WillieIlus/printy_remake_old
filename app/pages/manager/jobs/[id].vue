@@ -85,6 +85,7 @@ useJobNews(id, reload)
 </script>
 <template>
   <AppShell>
+    <LegacyTicketLink :key="id" kind="manager-job" :id="id" />
     <DataState :loading="card.loading.value" :error="card.error.value" @retry="reload">
       <template v-if="job">
         <PageHeader back="/manager/jobs" :kicker="job.code" :title="row ? `${words(row.product_label)} for ${row.client_name}` : 'Managed job'" :subtitle="job.owner?.label"><StatusBadge v-bind="badge" /></PageHeader>

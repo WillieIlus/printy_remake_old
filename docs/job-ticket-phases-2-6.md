@@ -52,3 +52,9 @@ Quote, Payment, Artwork, Production, Delivery. Finishing and QC roll into Produc
 - Playwright e2e specs were not run in this session (see the validation log in the PR).
 - Legacy detail pages are not retired; they remain operational detail pages.
 - The public `track/[code]` page still shows the code the user typed.
+
+## 7. Navigation (follow-up)
+
+- Each role's sidebar has a **Job Tickets** entry (`/buyer/tickets`, `/manager/tickets`, `/printer/tickets`). Existing entries (My quotes, My jobs, Quote requests, Managed jobs, Assigned jobs) are kept so no workflow is lost.
+- Each ticket list merges the role's jobs and quotes (`TICKET_LIST_SOURCES`), deduplicated by every reference a ticket carries (JT and QR aliases), with the same view filters.
+- "New request" (buyer) and "New quote" (manager) buttons sit on the ticket lists.

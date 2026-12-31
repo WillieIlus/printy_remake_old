@@ -360,16 +360,20 @@ export function ticketRouteFor(role: string, row: any): string {
  * reference, so the job (richer, with ticket stages) wins and the quote is kept
  * only when no job exists yet. Rows without any ticket reference are dropped.
  */
-export function mergeTicketRows(jobs: any[], quotes: any[]): any[] {
-  const byReference = new Map<string, any>()
-  const reference = (row: any) => [row?.ticket_reference, row?.quote_request_reference, row?.request_reference, row?.code]
-    .map(value => String(value || '').trim()).find(value => isTicketReference(value)) || ''
-  for (const row of [...jobs, ...quotes]) {
-    const key = reference(row)
-    if (!key) continue
-    if (!byReference.has(key)) byReference.set(key, row)
+export function mergeTicketRows(...lists: any[][]): any[] {
+  // A ticket can appear under its JT reference and its legacy QR alias, so a
+  // row is a duplicate when any of its references was already seen.
+  const seen = new Set<string>()
+  const merged: any[] = []
+  for (const row of lists.flat()) {
+    const refs = [row?.ticket_reference, row?.quote_request_reference, row?.request_reference, row?.code, row?.reference]
+      .map(value => String(value || '').trim())
+      .filter(value => isTicketReference(value))
+    if (!refs.length || refs.some(ref => seen.has(ref))) continue
+    refs.forEach(ref => seen.add(ref))
+    merged.push(row)
   }
-  return [...byReference.values()]
+  return merged
 }
 
 /** Which legacy page a retired route belongs to, for resolving it to its ticket. */
@@ -401,4 +405,18 @@ export function legacyTicketSource(kind: LegacyTicketKind, id: number): { endpoi
 export function legacyTicketReference(payload: any): string {
   return [ticketReference(payload), payload?.quote_request_reference, payload?.request_reference, payload?.code]
     .map(value => String(value || '').trim()).find(value => isTicketReference(value)) || ''
+}
+
+/** Endpoints whose rows make up each role's ticket list, in priority order (jobs before quotes). */
+export const TICKET_LIST_SOURCES: Record<'buyer' | 'manager' | 'printer', readonly string[]> = {
+  buyer: ['dashboard/client/jobs/', 'dashboard/client/quotes/'],
+  manager: ['dashboard/partner/jobs/', 'dashboard/partner/quotes/'],
+  printer: ['shop/assignments/'],
+}
+
+/** Ticket list entries for one role: merged, deduplicated, filtered, each with its canonical path. */
+export function ticketListEntries(role: string, lists: any[][], filter: TicketListFilter): { row: any; flags: ReturnType<typeof ticketBadges>; to: string }[] {
+  return mergeTicketRows(...lists)
+    .map(row => ({ row, flags: ticketBadges(row), to: ticketRouteFor(role, row) }))
+    .filter(entry => entry.to && ticketMatchesFilter(filter, entry.flags))
 }

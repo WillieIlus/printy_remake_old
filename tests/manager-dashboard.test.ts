@@ -18,9 +18,9 @@ const stages = [
 ]
 
 describe('manager dashboard projections', () => {
-  it('keeps the reference six-stage rail without dropping Finishing from production', () => {
+  it('keeps the five-stage customer rail without dropping Finishing/QC from production', () => {
     const job = { ticket: { stages } }
-    expect(managerStages(job).map((stage) => stage.key)).toEqual(['quote', 'artwork', 'payment', 'production', 'qc', 'delivery'])
+    expect(managerStages(job).map((stage) => stage.key)).toEqual(['quote', 'payment', 'artwork', 'production', 'delivery'])
     expect(productionSteps(job).map((stage) => stage.key)).toEqual(['production', 'finishing', 'qc'])
     expect(productionSteps(job)[1]).toMatchObject({ label: 'Finishing', state: 'upcoming', stateLabel: 'Waiting' })
   })
@@ -102,6 +102,8 @@ describe('manager dashboard projections', () => {
     expect(productFor({ product_label: 'business_cards' }, null, null)).toBe('Business cards')
     expect(jobCode({}, null, null)).toBe('—')
     expect(jobCode({ code: 'JOB-0042' }, null, null)).toBe('JOB-0042')
+    expect(jobCode({ code: 'QR-0042', ticket_reference: 'JT-0042' }, null, null)).toBe('JT-0042')
+    expect(jobCode({ code: 'QR-0042' }, null, null)).toBe('QR-0042')
   })
 
   it('shows an overdue clock from the server overdue duration', () => {

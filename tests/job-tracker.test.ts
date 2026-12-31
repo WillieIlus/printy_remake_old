@@ -7,8 +7,8 @@ import {
   trackerTiming,
 } from '../app/utils/jobTracker'
 
-const keys = ['quote', 'artwork', 'payment', 'production', 'finishing', 'qc', 'delivery']
-const labels = ['Quote', 'Artwork', 'Payment', 'Production', 'Finishing', 'Quality check', 'Delivery']
+const keys = ['quote', 'payment', 'artwork', 'production', 'delivery']
+const labels = ['Quote', 'Payment', 'Artwork', 'Production', 'Delivery']
 
 function stages(active = 'production', state = 'current') {
   return keys.map((key, index) => ({
@@ -51,14 +51,14 @@ function at(value: string, synced = '2026-12-25T10:00:00Z') {
 
 describe('live job tracker projections', () => {
   it.each([
-    ['quote', 'Stage 1 of 7'],
-    ['production', 'Stage 4 of 7'],
-    ['delivery', 'Stage 7 of 7'],
+    ['quote', 'Stage 1 of 5'],
+    ['production', 'Stage 4 of 5'],
+    ['delivery', 'Stage 5 of 5'],
   ])('shows the real position for the %s stage', (active, position) => {
     const summary = stageSummary(stages(active), ticket(active))
     expect(summary.positionLabel).toBe(position)
     expect(summary.current?.key).toBe(active)
-    expect(summary.stageCount).toBe(7)
+    expect(summary.stageCount).toBe(5)
     expect(summary.stages.map(stage => stage.key)).toEqual(keys)
   })
 
@@ -69,16 +69,29 @@ describe('live job tracker projections', () => {
     }))
     const summary = stageSummary(allDone, ticket('delivery', { stages: allDone, overdue_level: 'done' }))
     expect(summary.completed).toBe(true)
-    expect(summary.positionLabel).toBe('All 7 stages complete')
-    expect(summary.doneCount).toBe(7)
+    expect(summary.positionLabel).toBe('All 5 stages complete')
+    expect(summary.doneCount).toBe(5)
     expect(summary).not.toHaveProperty('percent')
   })
 
-  it('keeps Finishing in the server rail and uses recorded stage durations', () => {
-    const summary = stageSummary(stages('production'))
-    expect(summary.stages.map(stage => stage.key)).toContain('finishing')
+  it('folds legacy Finishing and QC into Production overlays and uses recorded stage durations', () => {
+    const legacy = [
+      { key: 'quote', label: 'Quote', state: 'done', entered_at: '2026-12-25T00:00:00Z', exited_at: '2026-12-25T01:00:00Z', duration_seconds: 3600 },
+      { key: 'artwork', label: 'Artwork', state: 'done', entered_at: '2026-12-25T01:00:00Z', exited_at: '2026-12-25T02:00:00Z', duration_seconds: 3600 },
+      { key: 'payment', label: 'Payment', state: 'done', entered_at: '2026-12-25T02:00:00Z', exited_at: '2026-12-25T03:00:00Z', duration_seconds: 3600 },
+      { key: 'production', label: 'Production', state: 'done', entered_at: '2026-12-25T08:00:00Z', exited_at: '2026-12-25T09:00:00Z', duration_seconds: 3600 },
+      { key: 'finishing', label: 'Finishing', state: 'current', entered_at: '2026-12-25T09:00:00Z', exited_at: null, duration_seconds: null },
+      { key: 'qc', label: 'Quality check', state: 'upcoming', entered_at: null, exited_at: null, duration_seconds: null },
+      { key: 'delivery', label: 'Delivery', state: 'upcoming', entered_at: null, exited_at: null, duration_seconds: null },
+    ]
+    const summary = stageSummary(legacy)
+    expect(summary.stages.map(stage => stage.key)).toEqual(keys)
+    const production = summary.stages.find(stage => stage.key === 'production')
+    expect(production?.state).toBe('current')
+    expect(production?.overlays?.finishing?.label).toBe('Finishing')
+    expect(production?.overlays?.qc?.label).toBe('Quality check')
     const done = trackerStageDuration(summary.stages[0], at('2026-12-25T10:00:00Z'))
-    const current = trackerStageDuration(summary.stages[3], at('2026-12-25T10:00:00Z'))
+    const current = trackerStageDuration(production!, at('2026-12-25T10:00:00Z'))
     expect(done).toMatchObject({ seconds: 3600 })
     expect(current).toMatchObject({ seconds: 7200 })
   })

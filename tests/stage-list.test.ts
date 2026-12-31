@@ -3,8 +3,8 @@ import { mount, type VueWrapper } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import StageList from '../app/components/StageList.vue'
 
-const keys = ['quote', 'artwork', 'payment', 'production', 'finishing', 'qc', 'delivery']
-const labels = ['Quote', 'Artwork', 'Payment', 'Production', 'Finishing', 'Quality check', 'Delivery']
+const keys = ['quote', 'payment', 'artwork', 'production', 'delivery']
+const labels = ['Quote', 'Payment', 'Artwork', 'Production', 'Delivery']
 
 function makeJob(active = 'production') {
   const activeIndex = keys.indexOf(active)
@@ -44,7 +44,7 @@ describe('StageList live tracker', () => {
     wrapper = mount(StageList, {
       props: { job, ticket: job.ticket, stages: job.ticket.stages, role: 'buyer', connection: 'live' },
     })
-    expect(wrapper.text()).toContain('Stage 4 of 7')
+    expect(wrapper.text()).toContain('Stage 4 of 5')
     expect(wrapper.get('[data-testid="elapsed-time"]').text()).toBe('02:00:00')
     expect(wrapper.get('[data-testid="remaining-time"]').text()).toBe('02:00:00')
 
@@ -60,17 +60,17 @@ describe('StageList live tracker', () => {
     wrapper = mount(StageList, {
       props: { job, ticket: job.ticket, stages: job.ticket.stages, role: 'buyer', connection: 'live' },
     })
-    const updated = makeJob('qc')
+    const updated = makeJob('delivery')
     updated.ticket.server_now = '2026-12-25T11:00:00Z'
     updated.ticket.progress = { mode: 'time', percent: 75, elapsed_seconds: 10800, remaining_seconds: 3600, overdue_seconds: 0, paused: false }
     updated.ticket.attention = { needs_you: true }
     updated.ticket.next_action = { code: 'confirm_artwork', label: 'Confirm artwork', actor: 'buyer' }
     await wrapper.setProps({ job: updated, ticket: updated.ticket, stages: updated.ticket.stages })
 
-    expect(wrapper.text()).toContain('Stage 6 of 7')
+    expect(wrapper.text()).toContain('Stage 5 of 5')
     expect(wrapper.text()).toContain('Needs You')
     expect(wrapper.text()).toContain('Confirm artwork')
-    expect(wrapper.get('[aria-current="step"]').text()).toContain('Quality check')
+    expect(wrapper.get('[aria-current="step"]').text()).toContain('Delivery')
   })
 
   it('keeps the last projection visible while disconnected and refreshes on reconnection', async () => {
@@ -83,7 +83,7 @@ describe('StageList live tracker', () => {
     })
     await wrapper.setProps({ connection: 'offline' })
     expect(wrapper.text()).toContain('Live updates are offline. Showing the last synced progress.')
-    expect(wrapper.text()).toContain('Stage 4 of 7')
+    expect(wrapper.text()).toContain('Stage 4 of 5')
     await wrapper.setProps({ connection: 'reconnecting' })
     expect(wrapper.text()).toContain('polling is active')
     await wrapper.setProps({ connection: 'live' })
@@ -134,7 +134,7 @@ describe('StageList live tracker', () => {
     wrapper = mount(StageList, {
       props: { job, ticket: job.ticket, stages: job.ticket.stages, role: 'buyer', connection: 'live' },
     })
-    expect(wrapper.get('[data-testid="stage-position"]').text()).toBe('Stage 4 of 7')
+    expect(wrapper.get('[data-testid="stage-position"]').text()).toBe('Stage 4 of 5')
     expect(wrapper.get('[data-testid="elapsed-time"]').text()).toBe('Not available')
     expect(wrapper.get('[data-testid="remaining-time"]').text()).toBe('Not available')
     expect(wrapper.find('.time-window').exists()).toBe(false)
@@ -150,7 +150,7 @@ describe('StageList live tracker', () => {
     wrapper = mount(StageList, {
       props: { job, ticket: job.ticket, stages: job.ticket.stages, role: 'buyer', connection: 'live' },
     })
-    expect(wrapper.text()).toContain('All 7 stages complete')
+    expect(wrapper.text()).toContain('All 5 stages complete')
     expect(wrapper.text()).toContain('Completed')
     expect(wrapper.text()).toContain('No action needed')
     expect(wrapper.get('[data-testid="remaining-time"]').text()).toBe('Completed')

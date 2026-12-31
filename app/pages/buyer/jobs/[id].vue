@@ -76,6 +76,7 @@ async function confirm() {
 </script>
 <template>
   <AppShell>
+    <LegacyTicketLink :key="id" kind="buyer-job" :id="id" />
     <DataState :loading="tracked.loading.value" :error="tracked.error.value" @retry="reload">
       <template v-if="job">
         <PageHeader back="/buyer/jobs" :kicker="job.job_code" :title="job.short_title || job.title" :subtitle="job.short_title ? job.title : ''"><StatusBadge v-bind="jobStage(job)" /></PageHeader>

@@ -7,8 +7,10 @@ import {
   mergeTicketRows,
   TICKET_BLOCKED_ACTION_CODES,
   ticketActionAllowed,
+  ticketListEntries,
   ticketMatchesFilter,
   ticketRouteFor,
+  TICKET_LIST_SOURCES,
 } from '../../app/utils/jobTicket'
 
 const JT = 'JT-20261230-0007'
@@ -99,5 +101,30 @@ describe('app deep links point to the canonical ticket', () => {
     expect(appRoute(`/app/printer/tickets/${QR}`)).toBe(`/printer/tickets/${QR}`)
     expect(appRoute('/app/printer/jobs/9')).toBe('/printer/jobs?assignment=9')
     expect(appRoute('/app/buyer/jobs/5')).toBe('/buyer/jobs/5')
+  })
+})
+
+describe('ticket lists per role', () => {
+  it('builds the manager list from jobs and quotes, one ticket per reference, opening manager pages', () => {
+    const job = { ticket_reference: JT, code: QR, ticket: { stages: [] } }
+    const sameTicketQuote = { code: QR }
+    const quoteOnly = { code: 'QR-20261230-0009' }
+    const entries = ticketListEntries('manager', [[job], [sameTicketQuote, quoteOnly]], 'all')
+    expect(entries.map(e => e.to)).toEqual([`/manager/tickets/${JT}`, '/manager/tickets/QR-20261230-0009'])
+  })
+
+  it('builds the printer list from assignments and applies the attention filter', () => {
+    const assignments = [
+      { quote_request_reference: QR, ticket: { attention: { needs_you: true }, next_action: { code: 'accept_job' } } },
+      { quote_request_reference: 'QR-20261230-0010', ticket: { attention: { needs_you: false } } },
+    ]
+    const attention = ticketListEntries('printer', [assignments], 'attention')
+    expect(attention.map(e => e.to)).toEqual([`/printer/tickets/${QR}`])
+    expect(ticketListEntries('printer', [assignments], 'all')).toHaveLength(2)
+  })
+
+  it('exposes the same sources the list components fetch for each role', () => {
+    expect(TICKET_LIST_SOURCES.buyer).toEqual(['dashboard/client/jobs/', 'dashboard/client/quotes/'])
+    expect(TICKET_LIST_SOURCES.printer).toEqual(['shop/assignments/'])
   })
 })

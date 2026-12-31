@@ -20,9 +20,9 @@ const section = computed(() => (route.path.split('/')[1] || 'buyer') as UiRole)
 const TITLES: Record<UiRole, string> = { buyer: 'Your Printy workspace', manager: 'Manager workspace', printer: 'Production desk', admin: 'Operations overview' }
 const ROLE_LABEL: Record<UiRole, string> = { buyer: 'Buyer view', manager: 'Manager view', printer: 'Printer view', admin: 'Admin view' }
 const MENUS = {
-  buyer: [['Overview', '', Home], ['My quotes', '/quotes', FileText], ['My jobs', '/jobs', BriefcaseBusiness], ['Messages', '/messages', MessageCircle], ['Notifications', '/notifications', Bell]],
-  manager: [['Work queue', '', Home], ['Quote requests', '/quotes', FileText], ['Managed jobs', '/jobs', BriefcaseBusiness], ['Clients', '/clients', ClipboardList], ['Earnings', '/earnings', CircleDollarSign], ['Messages', '/messages', MessageCircle], ['Notifications', '/notifications', Bell]],
-  printer: [['Production queue', '', Home], ['Assigned jobs', '/jobs', PackageCheck], ['My shop', '/shop', Store], ['Earnings', '/earnings', CircleDollarSign], ['Messages', '/messages', MessageCircle], ['Notifications', '/notifications', Bell]],
+  buyer: [['Overview', '', Home], ['Job Tickets', '/tickets', FileText], ['My quotes', '/quotes', FileText], ['My jobs', '/jobs', BriefcaseBusiness], ['Messages', '/messages', MessageCircle], ['Notifications', '/notifications', Bell]],
+  manager: [['Work queue', '', Home], ['Job Tickets', '/tickets', FileText], ['Quote requests', '/quotes', FileText], ['Managed jobs', '/jobs', BriefcaseBusiness], ['Clients', '/clients', ClipboardList], ['Earnings', '/earnings', CircleDollarSign], ['Messages', '/messages', MessageCircle], ['Notifications', '/notifications', Bell]],
+  printer: [['Production queue', '', Home], ['Job Tickets', '/tickets', FileText], ['Assigned jobs', '/jobs', PackageCheck], ['My shop', '/shop', Store], ['Earnings', '/earnings', CircleDollarSign], ['Messages', '/messages', MessageCircle], ['Notifications', '/notifications', Bell]],
   admin: [['Operations desk', '', Home], ['Users', '/users', ClipboardList], ['Managers', '/managers', UserRound], ['Printers', '/printers', Printer], ['Quotes', '/quotes', FileText], ['Jobs', '/jobs', BriefcaseBusiness], ['Payments', '/payments', ShieldCheck], ['Disputes', '/exceptions', Scale], ['Messages', '/messages', MessageCircle], ['Notifications', '/notifications', Bell]],
 } as const
 const items = computed(() => MENUS[section.value].map(([label, path, icon]) => ({ label, to: `/${section.value}${path}`, icon })))

@@ -127,7 +127,7 @@ async function confirm() {
               <p v-if="qcDetail" class="mt-1 text-sm text-muted">{{ qcDetail }}</p>
               <p v-if="qc.state === 'waiting_for_manager'" class="mt-2 text-xs text-muted">Nothing is sent to you before your print manager approves the print.</p>
             </section>
-            <JobMessages :job-id="id" role="buyer" :names="{ client: row.data.value?.manager_name }" />
+            <JobMessages :job-id="id" role="buyer" :names="{ client: row.data.value?.manager_name }" :summary="job.short_title || job.title" />
           </div>
           <aside class="space-y-5">
             <section class="app-surface p-5" :class="canPay ? 'role-action-card' : 'role-info-card'" data-testid="managed-job-payment">

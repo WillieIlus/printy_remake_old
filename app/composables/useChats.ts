@@ -7,6 +7,8 @@ export type ChatMessage = {
   body: string
   mine: boolean
   name: string
+  /** Server sender role ('client' | 'manager' | 'printer' | 'system'), when the API provides it. */
+  senderRole?: string
   at: string
   sentAt: string | null
   deliveredAt: string | null
@@ -53,6 +55,7 @@ function chatMessage(message: any, mine: boolean): ChatMessage {
     body: message.body ?? message.message ?? '',
     mine,
     name: message.sender_name || words(message.sender_role),
+    senderRole: message.sender_role || '',
     at: message.created_at || message.sent_at || '',
     sentAt: message.sent_at || message.created_at || null,
     deliveredAt: message.delivered_at || null,
@@ -64,17 +67,67 @@ function chatMessage(message: any, mine: boolean): ChatMessage {
 
 const isUnread = (m: ChatMessage) => !m.mine && !m.readAt
 
+/** Generic labels are not a manager's name, so a greeting must not address them as one. */
+const GREETING_PLACEHOLDERS = new Set(['your print manager', 'your manager', 'print manager', 'manager', 'client', 'printer'])
+
+/**
+ * The words a buyer's first attachment-only message should carry: the file
+ * was uploaded with the quote request, but no text was ever written for it.
+ */
+export function buyerQuoteGreeting(managerName?: string | null, summary?: string | null): string {
+  const rawName = String(managerName || '').trim()
+  const name = GREETING_PLACEHOLDERS.has(rawName.toLowerCase()) ? '' : rawName
+  const subject = String(summary || '').trim().replace(/\.+$/, '') || 'this print job'
+  return name
+    ? `Hi ${name}, please give me a quote of ${subject}.`
+    : `Hi, please give me a quote of ${subject}.`
+}
+
+/** One-line summary of what was asked for, from the quote's spec summary rows. */
+export function quoteSpecSummaryText(quote: any): string {
+  const rows = Array.isArray(quote?.spec_summary) ? quote.spec_summary : []
+  const parts = rows.map((s: any) => {
+    const label = String(s?.product_name || s?.title || '').trim()
+    const quantity = s?.quantity
+    return [quantity ? `${quantity} ×` : '', label].filter(Boolean).join(' ')
+  }).filter(Boolean)
+  if (parts.length) return parts.join('; ')
+  return String(quote?.title || quote?.spec?.summary || '').trim()
+}
+
+/**
+ * Give the buyer's first blank, attachment-only message its greeting text.
+ * The attachment itself is untouched, later messages are untouched, and a
+ * buyer message that already has words is never rewritten.
+ */
+function withBuyerGreeting(messages: ChatMessage[], managerName: string | undefined, summary: string): ChatMessage[] {
+  if (!messages.some(m => !m.body?.trim() && m.attachments?.length && m.senderRole === 'client')) return messages
+  const greeting = buyerQuoteGreeting(managerName, summary)
+  let done = false
+  return messages.map((m) => {
+    if (done || m.body?.trim() || !m.attachments?.length || m.senderRole !== 'client') return m
+    done = true
+    return { ...m, body: greeting }
+  })
+}
+
 /** One job holds one conversation per audience: the client's and the printer's never mix. */
-export function jobChats(role: UiRole, id: number, bundle: any, names: Record<string, string | undefined> = {}, topic = '', at = ''): Chat[] {
+export function jobChats(role: UiRole, id: number, bundle: any, names: Record<string, string | undefined> = {}, topic = '', at = '', summary = ''): Chat[] {
   const all = (bundle?.stages || []).flatMap((stage: any) => stage.messages || [])
   const sharedFiles = Array.isArray(bundle?.files) ? bundle.files : []
   return (bundle?.audiences || []).map((a: any) => {
-    const messages: ChatMessage[] = all.filter((m: any) => m.audience === a.key)
+    const chatName = names[a.key] || PEOPLE[role][a.key] || a.label
+    let messages: ChatMessage[] = all.filter((m: any) => m.audience === a.key)
       .map((m: any) => chatMessage(m, !!m.is_mine))
       .sort((x: ChatMessage, y: ChatMessage) => x.at.localeCompare(y.at))
+    // The buyer's opening message is often attachment-only. It should still
+    // say what the attachment is for, addressed to the assigned manager.
+    if (a.key === 'client') {
+      messages = withBuyerGreeting(messages, role === 'buyer' ? chatName : undefined, summary)
+    }
     return {
       key: `job:${id}:${a.key}`, id, audience: a.key, topic, messages,
-      name: names[a.key] || PEOPLE[role][a.key] || a.label,
+      name: chatName,
       to: `/${role}/jobs/${id}`,
       // Admins can read every conversation. They do not take part.
       unread: role === 'admin' ? 0 : messages.filter(isUnread).length,
@@ -128,12 +181,13 @@ const canReplyToQuote = (quote: any) => ['sent', 'revised', 'modified', 'accepte
 export function quoteChat(role: UiRole, quote: any): Chat {
   const artworkFiles = Array.isArray(quote.artwork?.files) ? quote.artwork.files : []
   const attachments = Array.isArray(quote.attachments) ? quote.attachments : []
+  const managerName = role === 'buyer' ? quote.assigned_manager?.display_name : undefined
   return {
     key: `quote:${quote.id}`, id: quote.id, audience: '',
     name: (role === 'manager' ? quote.customer_name : quote.assigned_manager?.display_name) || PEOPLE[role].client!,
     topic: `Quote ${quote.code || quote.reference || quote.request_reference}`,
     to: `/${role}/quotes/${quote.id}`,
-    messages: quoteMessages(role, quoteThread(quote)),
+    messages: withBuyerGreeting(quoteMessages(role, quoteThread(quote)), managerName, quoteSpecSummaryText(quote)),
     unread: 0,
     canReply: canReplyToQuote(quote),
     at: quote.updated_at || quote.created_at || '',
@@ -226,7 +280,7 @@ export async function loadChats(role: UiRole): Promise<Chat[]> {
     // A job without a shop has no printer to write to yet.
     const names = { client: role === 'buyer' ? j.manager_name : j.client_name, printer: role === 'printer' ? '' : j.assigned_shop_name || j.shop_name }
     try {
-      return jobChats(role, id, await api(`managed-jobs/${id}/messages/`), names, topic, j.updated_at)
+      return jobChats(role, id, await api(`managed-jobs/${id}/messages/`), names, topic, j.updated_at, product)
         .filter(c => c.messages.length || c.audience !== 'printer' || role === 'printer' || names.printer)
     } catch { return [] }
   }))

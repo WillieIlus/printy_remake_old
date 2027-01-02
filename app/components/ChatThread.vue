@@ -74,7 +74,7 @@ function removePending(id: number) {
 
 function send() {
   const body = draft.value.trim()
-  if (!body || props.busy) return
+  if (!body || props.busy || !props.chat.canReply) return
   const id = --pendingId
   pending.value = [...pending.value, {
     id, body, mine: true, name: 'You', at: new Date().toISOString(),
@@ -86,8 +86,10 @@ function send() {
   }, () => removePending(id))
 }
 // Enter sends. Shift+Enter starts a new line. An unfinished IME word is left alone.
+// While messaging is not open yet the box stays typeable for drafting, so
+// Enter behaves like a normal textarea instead of swallowing the keystroke.
 function onKey(event: KeyboardEvent) {
-  if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return
+  if (event.key !== 'Enter' || event.shiftKey || event.isComposing || !props.chat.canReply) return
   event.preventDefault()
   send()
 }
@@ -146,10 +148,13 @@ function mention() {
         </div>
       </template>
     </div>
-    <form v-if="chat.canReply" class="chat-compose" @submit.prevent="send">
-      <button type="button" class="chat-tool" :aria-label="`Mention ${name}`" title="Mention" @click="mention"><AtSign :size="18" /></button>
-      <textarea ref="box" v-model="draft" class="neu-input" rows="1" maxlength="2000" :aria-label="`Message to ${name}`" placeholder="Type a message" @keydown="onKey" />
-      <button class="chat-send" :disabled="busy || !draft.trim()" aria-label="Send message"><SendHorizontal :size="18" /></button>
-    </form>
+    <div>
+      <form class="chat-compose" @submit.prevent="send">
+        <button type="button" class="chat-tool" :aria-label="`Mention ${name}`" title="Mention" @click="mention"><AtSign :size="18" /></button>
+        <textarea ref="box" v-model="draft" class="neu-input" rows="1" maxlength="2000" :aria-label="`Message to ${name}`" placeholder="Type a message" :aria-describedby="chat.canReply ? undefined : 'chat-reply-note'" @keydown="onKey" />
+        <button class="chat-send" :disabled="busy || !draft.trim() || !chat.canReply" aria-label="Send message"><SendHorizontal :size="18" /></button>
+      </form>
+      <p v-if="!chat.canReply" id="chat-reply-note" class="px-4 pb-3 text-xs text-[#5f6575]" role="note">You can write your message here now. Sending opens once messaging is available for this conversation.</p>
+    </div>
   </div>
 </template>

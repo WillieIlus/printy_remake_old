@@ -135,7 +135,7 @@ useJobNews(id, reload)
               <QualityCheck v-if="checking" class="mt-3" :job-id="id" :sent-back="job.problem?.note" @done="reload" />
               <JobProblem v-else class="mt-4" :job-id="id" role="manager" :problem="job.problem" :status="row?.status" @done="reload" />
             </NeumorphicSurface>
-            <JobMessages :job-id="id" role="manager" :names="{ client: row?.client_name, printer: row?.assigned_shop_name }" />
+            <JobMessages :job-id="id" role="manager" :names="{ client: row?.client_name, printer: row?.assigned_shop_name }" :summary="job?.short_title || job?.title || row?.title" />
           </div>
           <aside class="space-y-5">
             <DisputeForm :job-id="id" :disputed="row?.status === 'disputed'" @opened="reload" />

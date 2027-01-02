@@ -3,11 +3,11 @@ import type { UiRole } from '~/composables/useAuth'
 import type { Chat } from '~/composables/useChats'
 
 // The chat on a job page. A manager sees two: one with the client, one with the printer.
-const props = defineProps<{ jobId: number; role: UiRole; names?: Record<string, string | undefined> }>()
+const props = defineProps<{ jobId: number; role: UiRole; names?: Record<string, string | undefined>; summary?: string }>()
 const { changed, contacts } = useLive()
 const bundle = useResource(() => api(`managed-jobs/${props.jobId}/messages/`))
 const chats = ref<Chat[]>([])
-watch(() => [bundle.data.value, props.names], () => { chats.value = jobChats(props.role, props.jobId, bundle.data.value, props.names) })
+watch(() => [bundle.data.value, props.names, props.summary], () => { chats.value = jobChats(props.role, props.jobId, bundle.data.value, props.names, '', '', props.summary) })
 const audience = ref('')
 const chat = computed(() => chats.value.find(c => c.audience === audience.value) || chats.value[0])
 const { busy, run } = useAction()
